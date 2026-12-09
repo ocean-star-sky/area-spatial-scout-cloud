@@ -18,7 +18,7 @@ REPO = Path(__file__).resolve().parents[1]
 MUTATIONS = [
     (
         "job_id の書式検証を撤去 (単独では 2段目のガードが残る=inert のはず)",
-        "app.py",
+        "store.py",
         'JOB_ID_RE = re.compile(r"^[0-9]{8}_[0-9]{6}_[0-9a-f]{6}$")',
         'JOB_ID_RE = re.compile(r"^.*$")',
         "tests/test_security.py::test_encoded_parent_traversal_is_rejected",
@@ -26,23 +26,23 @@ MUTATIONS = [
     ),
     (
         "パスガードを両方撤去 (パストラバーサル完全復活)",
-        "app.py",
-        '    if not job_dir.is_relative_to(OUTPUTS_DIR.resolve()) or not job_dir.is_dir():',
-        "    if not job_dir.is_dir():",
+        "store.py",
+        "        if not candidate.is_relative_to(self.base_dir.resolve()) or not candidate.is_dir():",
+        "        if not candidate.is_dir():",
         "tests/test_security.py::test_encoded_parent_traversal_is_rejected",
     ),
     (
         "認証を無効化 (誰でも実行可)",
         "app.py",
-        "    if not password or not secrets.compare_digest(password, SCOUT_PASSWORD):",
+        '    if not password or not secrets.compare_digest(password.encode("utf-8"), SCOUT_PASSWORD.encode("utf-8")):',
         "    if False:",
         "tests/test_security.py::test_jobs_listing_requires_password",
     ),
     (
         "ダウンロードトークン検証を撤去",
         "app.py",
-        '    if not t or not secrets.compare_digest(t, download_token(job_id)):',
-        "    if False:",
+        '    return bool(token) and secrets.compare_digest(token.encode("utf-8"), download_token(job_id).encode("utf-8"))',
+        "    return True",
         "tests/test_security.py::test_download_requires_valid_token",
     ),
     (
@@ -55,7 +55,7 @@ MUTATIONS = [
     (
         "catch-all が API の 404 を隠す",
         "app.py",
-        '    if full_path.startswith("api/"):',
+        '    if full_path.startswith(("api/", "static/")):',
         "    if False:",
         "tests/test_security.py::test_unknown_api_path_returns_404_not_html",
     ),
@@ -76,8 +76,8 @@ MUTATIONS = [
     (
         "廃止済みモデルを候補に戻す",
         "research_engine.py",
-        'DEFAULT_MODELS = ("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite")',
-        'DEFAULT_MODELS = ("gemini-1.5-flash", "gemini-2.0-flash")',
+        '_BUILTIN_MODELS = ("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite")',
+        '_BUILTIN_MODELS = ("gemini-1.5-flash", "gemini-2.0-flash")',
         "tests/test_research_engine.py::test_models_are_distinct_so_per_model_quota_can_fall_through",
     ),
     (
@@ -132,11 +132,11 @@ MUTATIONS = [
     (
         "存在オラクル復活 (トークン検証より先にディレクトリ解決)",
         "app.py",
-        "    if not t or not secrets.compare_digest(t, download_token(job_id)):\n"
+        "    if not token_is_valid(job_id, t):\n"
         '        raise HTTPException(status_code=403, detail="このファイルへのアクセス権がありません")\n'
         "    job_dir = resolve_job_dir(job_id)",
         "    job_dir = resolve_job_dir(job_id)\n"
-        "    if not t or not secrets.compare_digest(t, download_token(job_id)):\n"
+        "    if not token_is_valid(job_id, t):\n"
         '        raise HTTPException(status_code=403, detail="このファイルへのアクセス権がありません")',
         "tests/test_security.py::test_job_existence_is_not_leaked_without_token",
     ),
@@ -208,8 +208,11 @@ MUTATIONS = [
     (
         "住所補完をエリア判定の後ろへ動かす",
         "research_engine.py",
-        "    backfilled = backfill_addresses(by_genre, area, theme, key, models)\n    in_area, out_of_area = verify_area_match(by_genre, area)",
-        "    in_area, out_of_area = verify_area_match(by_genre, area)\n    backfilled = backfill_addresses(by_genre, area, theme, key, models)",
+        "    backfilled = backfill_addresses(by_genre, area, theme, key, models)\n"
+        '    _notify(progress, "area", f"候補 {len(by_genre)} 件の所在地を照合しています")\n'
+        "    in_area, out_of_area = verify_area_match(by_genre, area)",
+        "    in_area, out_of_area = verify_area_match(by_genre, area)\n"
+        "    backfilled = backfill_addresses(by_genre, area, theme, key, models)",
         "tests/test_address_backfill.py::test_backfill_runs_before_area_verification",
     ),
     (
@@ -246,8 +249,8 @@ MUTATIONS = [
     (
         "未グラウンディングでもクチコミを載せる",
         "research_engine.py",
-        "    if grounded:\n        reviews_added = backfill_reviews(data[\"spots\"], area, theme, key, models)",
-        "    if True:\n        reviews_added = backfill_reviews(data[\"spots\"], area, theme, key, models)",
+        '    if grounded:\n        _notify(progress, "reviews",',
+        '    if True:\n        _notify(progress, "reviews",',
         "tests/test_no_fabrication.py::test_ungrounded_response_carries_no_reviews",
     ),
     (
@@ -274,8 +277,8 @@ MUTATIONS = [
     (
         "公式サイトの OGP 画像を使わない (写真ゼロの状態へ巻き戻し)",
         "research_engine.py",
-        "            og_url = fetch_og_image_url(s.get(\"url\") or \"\")",
-        "            og_url = None",
+        '        og_url = fetch_og_image_url(spot.get("url") or "")',
+        "        og_url = None",
         "tests/test_research_engine.py::test_og_image_is_used_when_the_response_has_no_photo_urls",
     ),
     (
@@ -334,6 +337,126 @@ MUTATIONS = [
         "   なるべく簡潔に書くこと。",
         "tests/test_research_engine.py::test_prompt_forbids_a_prose_preamble",
     ),
+    # ---------------------------------------------------------------- v4: 保管・共有・出力
+    (
+        "共有リンクにメモと★を出す (閲覧専用リンクから私的なメモが漏れる)",
+        "app.py",
+        '        "annotations": STORE.get_annotations(job_id) if can_edit else {"pinned": False, "spots": {}},',
+        '        "annotations": STORE.get_annotations(job_id),',
+        "tests/test_reports_api.py::test_share_token_is_read_only_and_hides_private_notes",
+    ),
+    (
+        "レポート表示の認証を撤去 (鍵もトークンも無しで読める)",
+        "app.py",
+        "    if not can_edit and not token_is_valid(job_id, t):",
+        "    if False:",
+        "tests/test_reports_api.py::test_report_access_is_checked_before_existence",
+    ),
+    (
+        "ピン留め・メモの更新を鍵なしで受け付ける",
+        "app.py",
+        '@app.patch("/api/reports/{job_id}", dependencies=[Depends(require_auth_header)])',
+        '@app.patch("/api/reports/{job_id}")',
+        "tests/test_reports_api.py::test_new_endpoints_require_the_access_key_in_a_header",
+    ),
+    (
+        "レポート削除を鍵なしで受け付ける",
+        "app.py",
+        '@app.delete("/api/reports/{job_id}", dependencies=[Depends(require_auth_header)])',
+        '@app.delete("/api/reports/{job_id}")',
+        "tests/test_reports_api.py::test_new_endpoints_require_the_access_key_in_a_header",
+    ),
+    (
+        "HTML レポートを自サイトの権限で開かせる (保存済みアクセスキーを読める)",
+        "app.py",
+        '    headers = {"Content-Security-Policy": REPORT_HTML_CSP} if file_type == "html" else {}',
+        "    headers = {}",
+        "tests/test_reports_api.py::test_html_report_is_served_sandboxed",
+    ),
+    (
+        "写真の配信で任意のファイル名を通す (data.json や要約を写真として配る)",
+        "app.py",
+        "        if PHOTO_NAME_RE.match(name):\n            photo = job_dir / name",
+        "        if True:\n            photo = job_dir / name",
+        "tests/test_reports_api.py::test_photo_download_only_accepts_generated_names",
+    ),
+    (
+        "失敗した調査の場所を保管先に残す",
+        "app.py",
+        "        shutil.rmtree(final_dir, ignore_errors=True)\n",
+        "",
+        "tests/test_reports_api.py::test_persistent_storage_failure_leaves_nothing_in_either_place",
+    ),
+    (
+        "成果物を保管先へ直接書く (作業場所を使わない)",
+        "app.py",
+        '    staged = store.storage_mode() == "persistent"',
+        "    staged = False",
+        "tests/test_reports_api.py::test_persistent_storage_builds_locally_then_publishes",
+    ),
+    (
+        "ピン留めしたレポートも上限超過で消す",
+        "store.py",
+        "            removable = [j for j in completed if j not in pinned and j not in protected]",
+        "            removable = [j for j in completed if j not in protected]",
+        "tests/test_store.py::test_cleanup_keeps_pinned_reports_beyond_the_limit",
+    ),
+    (
+        "生成中のレポートを掃除で消す",
+        "store.py",
+        "                if age > INCOMPLETE_GRACE_SECONDS and job_id not in protected:",
+        "                if True:",
+        "tests/test_store.py::test_cleanup_leaves_reports_that_are_still_being_generated",
+    ),
+    (
+        "作ったばかりのレポートを掃除から守らない",
+        "store.py",
+        "        protected = set(protect)",
+        "        protected = set()",
+        "tests/test_store.py::test_cleanup_never_removes_the_report_that_was_just_created",
+    ),
+    (
+        "存在しないスポットにも注記を付けられる",
+        "store.py",
+        "                    if sid not in known_sids or not isinstance(patch, dict):",
+        "                    if not isinstance(patch, dict):",
+        "tests/test_store.py::test_annotations_ignore_unknown_spots_and_cap_memo_length",
+    ),
+    (
+        "位置を確認していない施設の座標を一覧に出す",
+        "store.py",
+        '        "lat": spot.get("lat") if spot.get("geocoded") else None,',
+        '        "lat": spot.get("lat"),',
+        "tests/test_store.py::test_summary_never_exposes_coordinates_of_ungeocoded_spots",
+    ),
+    (
+        "検索でカタカナとひらがなを区別する",
+        "store.py",
+        '.casefold().translate(_KATAKANA_TO_HIRAGANA)',
+        ".casefold()",
+        "tests/test_store.py::test_fold_absorbs_spelling_variation",
+    ),
+    (
+        "位置を確認していない施設を GeoJSON に載せる",
+        "exports.py",
+        "        if not has_coords(spot):\n            continue\n        features.append(",
+        "        features.append(",
+        "tests/test_exports.py::test_geojson_only_contains_geocoded_spots_in_lon_lat_order",
+    ),
+    (
+        "単体 HTML で調査結果の < を素通しする (スクリプトから抜け出せる)",
+        "exports.py",
+        '        .replace("<", "\\\\u003c")\n',
+        "",
+        "tests/test_exports.py::test_standalone_html_embeds_data_without_letting_it_escape_the_script",
+    ),
+    (
+        "http(s) 以外の URL も出力に載せる (javascript: リンク)",
+        "exports.py",
+        '    return isinstance(url, str) and url.startswith(("http://", "https://"))',
+        "    return isinstance(url, str)",
+        "tests/test_exports.py::test_non_http_urls_are_dropped_from_exports",
+    ),
 ]
 
 
@@ -366,11 +489,11 @@ def main() -> int:
         allow_inert = mut[5] if len(mut) > 5 else False
         work = Path(tempfile.mkdtemp(prefix="mut_"))
         dst = work / "repo"
-        shutil.copytree(REPO, dst, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"))
+        shutil.copytree(REPO, dst, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".venv", "outputs"))
 
         if name.startswith("パスガードを両方撤去"):
             # 書式検証だけ残っていると到達しないので、こちらも同時に緩める
-            ap = dst / "app.py"
+            ap = dst / "store.py"
             ap.write_text(
                 ap.read_text(encoding="utf-8").replace(
                     'JOB_ID_RE = re.compile(r"^[0-9]{8}_[0-9]{6}_[0-9a-f]{6}$")',

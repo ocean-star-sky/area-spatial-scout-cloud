@@ -20,6 +20,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -30,11 +31,25 @@ from geocoding import geocode_address, haversine_km
 # Gemini の無料枠は「モデル単位の 1 日あたりリクエスト数」で切られる
 # (実測: 429 GenerateRequestsPerDayPerProjectPerModel-FreeTier)。
 # そのため候補は必ず別モデルを並べ、1 モデルが枯渇しても次へ落ちるようにする。
-DEFAULT_MODELS = ("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite")
+# モデル ID は入れ替わりが速い (旧世代は予告のうえ廃止・別モデルへ転送される) ため、
+# 再デプロイ無しで差し替えられるよう GEMINI_MODELS (カンマ区切り) で上書きできる。
+_BUILTIN_MODELS = ("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite")
+
+
+def _models_from_env() -> tuple:
+    raw = os.environ.get("GEMINI_MODELS", "")
+    names = tuple(m.strip() for m in raw.split(",") if re.fullmatch(r"[A-Za-z0-9._-]+", m.strip()))
+    return names or _BUILTIN_MODELS
+
+
+DEFAULT_MODELS = _models_from_env()
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 REQUEST_TIMEOUT = 60.0
 MAX_OUTPUT_TOKENS = 8192
 PHOTOS_PER_SPOT = 2
+# 写真は施設ごとに別サイトから取るので並列にできる。直列だと 1 件 5 秒のタイムアウトが
+# 件数ぶん積み上がり、調査全体の待ち時間の大半を占めることがある。
+PHOTO_WORKERS = int(os.environ.get("PHOTO_WORKERS", "6"))
 
 # 指定エリアからこの距離を超えるスポットは「別エリア」として除外する。
 # 実測 (新橋を基準): 銀座 0.5km / 虎ノ門 0.7km / 六本木 2.3km / 渋谷 5.2km /
@@ -345,6 +360,8 @@ Google 検索を必ず使い、エリア「{area}」における「{theme}」の
       "rating": "評価 (確認できた場合のみ。例: 食べログ 3.65)",
       "reviews_count": 350,
       "address": "東京都…",
+      "nearest_station": "最寄駅と徒歩分数 (例: 銀座駅 徒歩3分。確認できなければ空文字)",
+      "hours": "営業時間・定休日 (確認できた場合のみ。40字以内)",
       "url": "公式サイトまたは予約URL",
       "key_topics": ["特徴1", "特徴2", "特徴3", "特徴4"],
       "pricing": "昼: … ｜ 夜: …",
@@ -737,37 +754,67 @@ def safe_spot_slug(raw, fallback: str) -> str:
     return slug or fallback
 
 
+def _photos_for_spot(spot: dict, slug: str, output_dir: Path) -> list[dict]:
+    """1 スポット分の写真を取得する (並列実行される。spot は読むだけで書き換えない)"""
+    urls = [u for u in (spot.get("photo_urls") or []) if isinstance(u, str) and u.startswith("http")]
+    origins = ["llm"] * len(urls)
+    if not urls:
+        # 調査応答が画像URLを返さなかった場合だけ、公式サイトの OGP 画像を候補にする
+        og_url = fetch_og_image_url(spot.get("url") or "")
+        if og_url:
+            urls, origins = [og_url], ["ogp"]
+    photos = []
+    for p_idx, url in enumerate(urls[:PHOTOS_PER_SPOT]):
+        target = output_dir / f"{slug}_photo_{p_idx + 1}.jpg"
+        if download_and_crop_image(url, target):
+            host = urllib.parse.urlparse(url).netloc
+            photos.append(
+                {
+                    "path": str(target),
+                    "caption": f"{spot.get('name', '')}（出典: {host}）",
+                    "source_url": url,
+                    "photo_source": origins[p_idx],
+                }
+            )
+    return photos
+
+
 def attach_photos(data: dict, output_dir: Path) -> int:
     """調査結果が示した実在画像URLのみを取得して添付する。取得できなければ写真なし。"""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    attached = 0
-    for i, s in enumerate(data.get("spots", [])):
-        urls = [u for u in (s.get("photo_urls") or []) if isinstance(u, str) and u.startswith("http")]
-        origins = ["llm"] * len(urls)
-        if not urls:
-            # 調査応答が画像URLを返さなかった場合だけ、公式サイトの OGP 画像を候補にする
-            og_url = fetch_og_image_url(s.get("url") or "")
-            if og_url:
-                urls, origins = [og_url], ["ogp"]
-        photos = []
+    spots = [s for s in data.get("spots", []) if isinstance(s, dict)]
+
+    # 保存名はスポットごとに必ず別にする。LLM が同じ id を 2 件に付けると、
+    # 並列取得で同じファイルへ同時に書き込んで写真が入れ違うため。
+    slugs: list[str] = []
+    for i, s in enumerate(spots):
         slug = safe_spot_slug(s.get("id"), f"spot_{i + 1}")
-        for p_idx, url in enumerate(urls[:PHOTOS_PER_SPOT]):
-            target = output_dir / f"{slug}_photo_{p_idx + 1}.jpg"
-            if download_and_crop_image(url, target):
-                host = urllib.parse.urlparse(url).netloc
-                photos.append(
-                    {
-                        "path": str(target),
-                        "caption": f"{s.get('name', '')}（出典: {host}）",
-                        "source_url": url,
-                        "photo_source": origins[p_idx],
-                    }
-                )
+        if slug in slugs:
+            slug = f"spot_{i + 1}_{len(slugs)}"
+        slugs.append(slug)
+
+    if not spots:
+        return 0
+    with ThreadPoolExecutor(max_workers=max(1, min(PHOTO_WORKERS, len(spots)))) as pool:
+        results = list(pool.map(lambda pair: _photos_for_spot(pair[0], pair[1], output_dir), zip(spots, slugs, strict=True)))
+
+    attached = 0
+    for s, photos in zip(spots, results, strict=True):
         if photos:
             s["photos"] = photos
             attached += len(photos)
     return attached
+
+
+def _notify(progress, stage: str, detail: str = "") -> None:
+    """進捗の通知。表示のための付加機能なので、通知側の失敗で調査を止めない。"""
+    if progress is None:
+        return
+    try:
+        progress(stage, detail)
+    except Exception as e:
+        print(f"[Warning] 進捗通知に失敗: {type(e).__name__}")
 
 
 def run_autonomous_research(
@@ -777,10 +824,14 @@ def run_autonomous_research(
     output_dir: Path = None,
     api_key: str = None,
     models: tuple = DEFAULT_MODELS,
+    progress=None,
 ) -> dict:
     """
     Gemini + Google Search でエリア×テーマの Top N を調査する。
     成立しなかった場合は ResearchUnavailable を送出する (架空データは返さない)。
+
+    progress(stage, detail) を渡すと、いまどの段階かを呼び出し元へ知らせる
+    (stage: search / address / area / reviews / photos)。
     """
     key = api_key or os.environ.get("GEMINI_API_KEY", "")
     if not key.strip():
@@ -810,6 +861,7 @@ def run_autonomous_research(
 
     while queue:
         model = queue.pop(0)
+        _notify(progress, "search", model)
         try:
             res_json = call_gemini(model, prompt, key)
         except urllib.error.HTTPError as he:
@@ -875,7 +927,10 @@ def run_autonomous_research(
 
     by_genre = filter_by_genre([s for s in spots if isinstance(s, dict)], theme)
     # エリア判定より前に住所を補完する。住所が無いとエリアの確認も地図掲載もできないため。
+    if ADDRESS_BACKFILL_ENABLED and any(not (s.get("address") or "").strip() for s in by_genre):
+        _notify(progress, "address", "住所が空だった施設の所在地を確認しています")
     backfilled = backfill_addresses(by_genre, area, theme, key, models)
+    _notify(progress, "area", f"候補 {len(by_genre)} 件の所在地を照合しています")
     in_area, out_of_area = verify_area_match(by_genre, area)
     data["spots"] = in_area[:count]
     if not data["spots"]:
@@ -893,6 +948,7 @@ def run_autonomous_research(
         normalize_spot_reviews(s)
 
     if grounded:
+        _notify(progress, "reviews", f"{len(data['spots'])} 件の利用者の声を出典つきで集めています")
         reviews_added = backfill_reviews(data["spots"], area, theme, key, models)
     else:
         # 検索が走っていない応答の「利用者の声」は実在の裏取りが無い。載せない。
@@ -925,6 +981,7 @@ def run_autonomous_research(
     ]
 
     if output_dir:
+        _notify(progress, "photos", "公式サイトなどの写真を取得しています")
         attached = attach_photos(data, Path(output_dir))
         print(f"[Research Engine] 実在画像の取得: {attached}枚")
 

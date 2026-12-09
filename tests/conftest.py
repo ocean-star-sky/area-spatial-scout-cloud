@@ -64,6 +64,9 @@ def _reload_app(monkeypatch, tmp_path, password):
     monkeypatch.setenv("SCOUT_PASSWORD", password)
     monkeypatch.delenv("SCOUT_DEBUG_ENABLED", raising=False)
     monkeypatch.delenv("DRIVE_PARENT_FOLDER_ID", raising=False)
+    # 保管先を環境変数で差し替えられると、テストが手元の実データを消しうる
+    monkeypatch.delenv("SCOUT_DATA_DIR", raising=False)
+    monkeypatch.delenv("SCOUT_MAX_REPORTS", raising=False)
     # tempfile.gettempdir() は初回呼び出し結果をキャッシュするため直接差し替える
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
@@ -94,13 +97,25 @@ def unconfigured_client(monkeypatch, tmp_path):
     return TestClient(_reload_app(monkeypatch, tmp_path, "").app)
 
 
+# 1 件目だけ位置が確認でき、2 件目は確認できない、という状況を固定で再現する
+GEOCODED_ADDRESSES = {"東京都中央区銀座1-1-1": (35.6740, 139.7690)}
+
+
 @pytest.fixture
 def stub_research(app_module, monkeypatch):
     """調査結果を固定値に差し替える (ネットワーク・API キー不要にする)"""
     import copy
 
+    import report_engine
+
     def _fake(area, theme, count=10, output_dir=None, **kwargs):
         return copy.deepcopy(SAMPLE_DATA)
 
+    def _no_tiles(*args, **kwargs):
+        raise OSError("network disabled in tests")
+
     monkeypatch.setattr(app_module, "run_autonomous_research", _fake)
+    # 成果物の生成でも外へ出ない (住所の位置確認と地図タイルの取得)
+    monkeypatch.setattr(report_engine, "geocode_address", GEOCODED_ADDRESSES.get)
+    monkeypatch.setattr(report_engine.urllib.request, "urlopen", _no_tiles)
     return app_module

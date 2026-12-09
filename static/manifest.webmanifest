@@ -1,0 +1,20 @@
+{
+  "name": "Area Spatial Scout",
+  "short_name": "Scout",
+  "description": "エリアとテーマを入れると、実在の店・施設を調べて地図つきレポートにまとめます。",
+  "lang": "ja",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f6f3ec",
+  "theme_color": "#f6f3ec",
+  "icons": [
+    { "src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ],
+  "shortcuts": [
+    { "name": "履歴", "url": "/history" },
+    { "name": "スポット検索", "url": "/spots" }
+  ]
+}
