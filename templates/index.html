@@ -2,350 +2,86 @@
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>Area Spatial Scout | クラウド自動レポートエンジン</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <link rel="apple-touch-icon" href="https://img.icons8.com/color/192/compass--v1.png">
-  <meta name="theme-color" content="#0F2C59">
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", sans-serif; }
-    .btn-primary { background: linear-gradient(135deg, #0F2C59 0%, #1E3E62 100%); }
-    .btn-primary:active { opacity: 0.85; transform: scale(0.98); }
-    .btn-success { background: linear-gradient(135deg, #059669 0%, #10B981 100%); }
-  </style>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Area Spatial Scout</title>
+  <meta name="description" content="エリアとテーマを入れると、実在の店・施設を調べて地図つきレポートにまとめます。">
+  <meta name="theme-color" content="#f6f3ec" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#14181b" media="(prefers-color-scheme: dark)">
+  <meta name="referrer" content="no-referrer">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Scout">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+  <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css?v=1.9.4">
+  <link rel="stylesheet" href="/static/app.css?v=__ASSET_VERSION__">
 </head>
-<body class="bg-slate-50 text-slate-900 min-h-screen pb-12">
+<body data-version="__APP_VERSION__">
 
-  <!-- ヘッダー -->
-  <header class="bg-[#0F2C59] text-white py-5 px-4 shadow-md sticky top-0 z-50">
-    <div class="max-w-md mx-auto flex items-center justify-between">
-      <div class="flex items-center space-x-2">
-        <span class="text-2xl">🗺️</span>
-        <div>
-          <h1 class="text-lg font-bold tracking-wide">Area Spatial Scout</h1>
-          <p class="text-xs text-blue-200">Cloud Autonomous Engine (Mac不要)</p>
-        </div>
-      </div>
-      <span class="text-xs bg-blue-800 text-blue-100 py-1 px-2.5 rounded-full border border-blue-600">Cloud Run</span>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" data-link>
+        <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#d4472a"/><path d="M32 51 20.7 35a13.8 13.8 0 1 1 22.6 0z" fill="#fffdf8"/><circle cx="32" cy="27" r="5.8" fill="#d4472a"/></svg>
+        <span class="brand-name">Area Spatial Scout</span>
+      </a>
+      <span class="topbar-spacer"></span>
+      <span class="status-chip" id="storageChip" hidden></span>
+      <button class="icon-btn" id="settingsBtn" type="button" aria-label="設定">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
     </div>
   </header>
 
-  <main class="max-w-md mx-auto px-4 mt-6">
-    
-    <!-- 概要カード -->
-    <div class="bg-white rounded-2xl p-5 shadow-sm border border-slate-200 mb-6">
-      <h2 class="text-sm font-bold text-slate-700 flex items-center mb-2">
-        <span class="mr-1.5">📱</span> スマホから一撃生成＆Google ドライブ直結
-      </h2>
-      <p class="text-xs text-slate-500 leading-relaxed">
-        エリアとテーマを入力すると、Gemini が Google 検索で実在の施設情報を確認し、国土地理院プロット地図・PC用A4カルテ・スマホ用Word（横スクロールゼロ）・CSV台帳を生成します。参照した出典はレポート巻末に記載されます。
-      </p>
-      <p class="text-[11px] text-slate-400 mt-2 leading-relaxed">
-        ※ 検索で確認できなかった項目は空欄になります。埋め合わせの推測値は記載しません。
-      </p>
-    </div>
+  <nav class="tabs" aria-label="メインメニュー">
+    <a class="tab" href="/" data-link data-tab="home">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <span>調べる</span>
+    </a>
+    <a class="tab" href="/history" data-link data-tab="history">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/></svg>
+      <span>履歴</span>
+    </a>
+    <a class="tab" href="/spots" data-link data-tab="spots">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/></svg>
+      <span>スポット</span>
+    </a>
+  </nav>
 
-    <!-- フォーム -->
-    <form id="scoutForm" class="space-y-4">
-      
-      <div>
-        <label class="block text-xs font-bold text-slate-700 mb-1">エリア指定</label>
-        <input type="text" id="area" name="area" placeholder="例: 銀座、新橋、渋谷、恵比寿" required
-               class="w-full text-base px-4 py-3 bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-[#0F2C59] focus:outline-none shadow-sm">
-      </div>
-
-      <div>
-        <label class="block text-xs font-bold text-slate-700 mb-1">テーマ・業態指定</label>
-        <input type="text" id="theme" name="theme" placeholder="例: 個室接待鮨、サウナ、隠れ家イタリアン" required
-               class="w-full text-base px-4 py-3 bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-[#0F2C59] focus:outline-none shadow-sm">
-      </div>
-
-      <div class="grid grid-cols-2 gap-3">
-        <div>
-          <label class="block text-xs font-bold text-slate-700 mb-1">厳選件数</label>
-          <select id="count" name="count" class="w-full text-base px-3 py-3 bg-white border border-slate-300 rounded-xl focus:outline-none shadow-sm font-medium">
-            <option value="10" selected>Top 10（標準・推奨）</option>
-            <option value="5">Top 5（クイック）</option>
-            <option value="15">Top 15（広域）</option>
-          </select>
-        </div>
-
-        <div>
-          <label class="block text-xs font-bold text-slate-700 mb-1">アクセスキー（必須）</label>
-          <input type="password" id="password" name="password" placeholder="合言葉" required
-                 class="w-full text-base px-3 py-3 bg-white border border-slate-300 rounded-xl focus:outline-none shadow-sm">
-        </div>
-      </div>
-
-      <!-- ワンタップ・プリセット -->
-      <div class="pt-1">
-        <label class="block text-xs font-bold text-slate-500 mb-1.5">⚡ クイック選択プリセット</label>
-        <div class="grid grid-cols-2 gap-2 text-xs">
-          <button type="button" onclick="setPreset('銀座', '個室接待鮨', 10)" class="p-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg text-slate-700 font-medium truncate">
-            🍣 銀座 × 個室接待鮨
-          </button>
-          <button type="button" onclick="setPreset('新橋', 'サウナ', 10)" class="p-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg text-slate-700 font-medium truncate">
-            ♨️ 新橋 × サウナ
-          </button>
-          <button type="button" onclick="setPreset('渋谷', 'コワーキングスペース', 10)" class="p-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg text-slate-700 font-medium truncate">
-            💻 渋谷 × コワーキング
-          </button>
-          <button type="button" onclick="setPreset('恵比寿', '個室接待イタリアン', 10)" class="p-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg text-slate-700 font-medium truncate">
-            🍷 恵比寿 × 接待ビストロ
-          </button>
-        </div>
-      </div>
-
-      <button type="submit" id="submitBtn" class="w-full btn-primary text-white font-bold py-4 rounded-xl shadow-lg mt-4 flex items-center justify-center space-x-2 text-base">
-        <span>🚀</span>
-        <span>完全クラウド調査 ＆ レポート生成開始</span>
-      </button>
-
-    </form>
-
-    <!-- 進捗・実行中ステータス -->
-    <div id="progressCard" class="hidden bg-white rounded-2xl p-6 shadow-md border border-slate-200 mt-6 text-center space-y-4">
-      <div class="inline-block animate-spin text-4xl mb-1">⏳</div>
-      <h3 class="text-base font-bold text-slate-800" id="statusTitle">自律リサーチを実行中...</h3>
-      <p class="text-xs text-slate-500" id="statusDetail">Geminiが最新のWeb情報・個室条件を照合しています</p>
-      
-      <!-- プログレスバー -->
-      <div class="w-full bg-slate-200 rounded-full h-2.5 overflow-hidden">
-        <div id="progressBar" class="bg-[#0F2C59] h-2.5 rounded-full transition-all duration-500" style="width: 25%"></div>
-      </div>
-      
-      <div class="text-[11px] text-slate-400">※Web検索を伴うため通常 30秒〜2分かかります。この画面を閉じると処理は中断されます。</div>
-    </div>
-
-    <!-- 失敗カード -->
-    <div id="errorCard" class="hidden bg-white rounded-2xl p-5 shadow-md border-2 border-rose-400 mt-6 space-y-3">
-      <div class="text-center text-3xl">⚠️</div>
-      <h3 class="text-base font-bold text-slate-800 text-center">調査を完了できませんでした</h3>
-      <p class="text-xs text-slate-600 leading-relaxed" id="errorMessage"></p>
-      <ul class="text-[11px] text-slate-400 list-disc pl-4 space-y-0.5" id="errorReasons"></ul>
-      <p class="text-[11px] text-slate-400">
-        推測で作った架空のレポートは生成しません。時間をおくか、エリア・テーマを変えてお試しください。
-      </p>
-      <div class="pt-1 text-center">
-        <button onclick="resetForm()" class="text-xs text-slate-500 underline">入力に戻る</button>
-      </div>
-    </div>
-
-    <!-- 完了カード -->
-    <div id="resultCard" class="hidden bg-white rounded-2xl p-5 shadow-xl border-2 border-emerald-500 mt-6 text-center space-y-4">
-      <div class="text-4xl mb-1">🎉</div>
-      <h3 class="text-base font-bold text-slate-800" id="resultTitle">レポート生成が完了しました！</h3>
-      <p class="text-xs text-slate-500">下のボタンからスマホやPCにワンタップで直接保存・閲覧できます。</p>
-
-      <!-- 地図プレビュー -->
-      <div id="mapContainer" class="rounded-xl overflow-hidden border border-slate-200 shadow-sm">
-        <img id="mapImg" src="" alt="国土地理院プロット地図" class="w-full h-auto block object-cover max-h-56">
-      </div>
-
-      <!-- ダウンロードボタングループ -->
-      <div class="space-y-2.5 text-left">
-        <!-- 1. スマホ閲覧専用 Word -->
-        <a id="mobileDocxLink" href="#" class="block w-full btn-primary text-white font-bold py-3.5 px-4 rounded-xl shadow flex items-center justify-between text-sm">
-          <div class="flex items-center space-x-2">
-            <span>📱</span>
-            <span>スマホ専用 Word を開く</span>
-          </div>
-          <span class="text-xs opacity-90 font-normal">横スクロールゼロ ➔</span>
-        </a>
-
-        <!-- 2. 全成果物一括ZIP -->
-        <a id="zipLink" href="#" class="block w-full bg-amber-600 hover:bg-amber-700 text-white font-bold py-3 px-4 rounded-xl shadow flex items-center justify-between text-sm">
-          <div class="flex items-center space-x-2">
-            <span>📦</span>
-            <span>全成果物一括ZIPを保存</span>
-          </div>
-          <span class="text-xs opacity-90 font-normal">Word2種・地図・CSV ➔</span>
-        </a>
-
-        <!-- 3. PC・印刷用 Word -->
-        <a id="pcDocxLink" href="#" class="block w-full bg-slate-800 hover:bg-slate-900 text-white font-bold py-2.5 px-4 rounded-xl shadow flex items-center justify-between text-xs">
-          <div class="flex items-center space-x-2">
-            <span>📄</span>
-            <span>PC・印刷用 Word (A4カルテ)</span>
-          </div>
-          <span class="text-xs opacity-75">全12pt以上 ➔</span>
-        </a>
-
-        <!-- 4. CSV台帳 -->
-        <a id="csvLink" href="#" class="block w-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold py-2 px-4 rounded-xl border border-slate-300 flex items-center justify-between text-xs">
-          <div class="flex items-center space-x-2">
-            <span>📊</span>
-            <span>スポット台帳 (CSV)</span>
-          </div>
-          <span class="text-xs text-slate-400">DL ➔</span>
-        </a>
-
-        <!-- 5. Google ドライブ（納品成功時のみ表示） -->
-        <a id="driveLink" href="#" target="_blank" class="hidden block w-full btn-success text-white font-bold py-3 px-4 rounded-xl shadow flex items-center justify-center space-x-2 text-sm mt-2">
-          <span>📂</span>
-          <span>Google ドライブで開く</span>
-        </a>
-        <p id="driveNote" class="hidden text-[11px] text-slate-400 leading-relaxed"></p>
-      </div>
-
-      <p id="resultMeta" class="text-[11px] text-slate-400 leading-relaxed"></p>
-
-      <div class="pt-2 border-t border-slate-200">
-        <button onclick="resetForm()" class="text-xs text-slate-500 underline">別のエリア・テーマを調べる</button>
-      </div>
-    </div>
-
+  <main id="view" tabindex="-1">
+    <noscript><div class="page"><p>この画面は JavaScript を有効にしてご利用ください。</p></div></noscript>
   </main>
 
-  <script>
-    function setPreset(area, theme, count) {
-      document.getElementById('area').value = area;
-      document.getElementById('theme').value = theme;
-      document.getElementById('count').value = count;
-    }
+  <dialog id="settingsDialog" aria-labelledby="settingsTitle">
+    <h2 id="settingsTitle">設定</h2>
+    <p class="muted small" style="margin:0">アクセスキーは、このアプリを自分だけが使えるようにするための合言葉です。</p>
+    <form method="dialog" id="settingsForm">
+      <label class="field" for="settingsKey">アクセスキー</label>
+      <input class="input" id="settingsKey" type="password" autocomplete="current-password" placeholder="合言葉を入力">
+      <label class="check"><input type="checkbox" id="settingsRemember" checked> この端末に保存する（次回から入力不要）</label>
+      <p class="small" id="settingsMessage" role="status" style="margin:8px 0 0"></p>
+      <dl class="kv" id="settingsStatus"></dl>
+      <div class="dialog-actions">
+        <button class="btn quiet danger" type="button" id="settingsForget">キーを消去</button>
+        <span class="grow"></span>
+        <button class="btn" type="button" id="settingsClose">閉じる</button>
+        <button class="btn" type="submit" id="settingsSave" style="border-color:var(--pin);color:var(--pin)">確認して保存</button>
+      </div>
+    </form>
+  </dialog>
 
-    const form = document.getElementById('scoutForm');
-    const progressCard = document.getElementById('progressCard');
-    const resultCard = document.getElementById('resultCard');
-    let pollInterval = null;
-    let watchdogTimer = null;
+  <dialog id="confirmDialog" aria-labelledby="confirmTitle">
+    <h2 id="confirmTitle"></h2>
+    <p class="small muted" id="confirmBody" style="margin:6px 0 0"></p>
+    <div class="dialog-actions">
+      <button class="btn" type="button" id="confirmCancel">やめる</button>
+      <button class="btn danger" type="button" id="confirmOk"></button>
+    </div>
+  </dialog>
 
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      
-      const area = document.getElementById('area').value.trim();
-      const theme = document.getElementById('theme').value.trim();
-      const count = document.getElementById('count').value;
-      const password = document.getElementById('password').value;
+  <div id="toast" role="status" aria-live="polite"></div>
 
-      form.classList.add('hidden');
-      progressCard.classList.remove('hidden');
-      resultCard.classList.add('hidden');
-      document.getElementById('errorCard').classList.add('hidden');
-
-      let curProgress = 15;
-      updateProgress(curProgress, "クラウドAIエンジン起動中...", "最新スポット情報を自律リサーチしています");
-
-      const animInterval = setInterval(() => {
-        if (curProgress < 85) {
-          curProgress += 12;
-          if (curProgress < 40) {
-            updateProgress(curProgress, "AIスポット抽出＆口コミ分析中...", "住所・評価・営業時間を精密解析中");
-          } else if (curProgress < 70) {
-            updateProgress(curProgress, "国土地理院プロット地図＆Word生成中...", "俯瞰マップとスマホ専用カルテを自動作成中");
-          } else {
-            updateProgress(curProgress, "成果物の最終パッケージング中...", "ダウンロードリンクを生成しています");
-          }
-        }
-      }, 1000);
-
-      try {
-        const response = await fetch('/api/scout/instant', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ area, theme, count: parseInt(count), password })
-        });
-
-        clearInterval(animInterval);
-
-        if (!response.ok) {
-          let msg = `生成に失敗しました (HTTP ${response.status})`;
-          let reasons = [];
-          try {
-            const detail = (await response.json()).detail;
-            if (typeof detail === 'string') {
-              msg = detail;
-            } else if (detail && typeof detail === 'object') {
-              msg = detail.message || msg;
-              reasons = detail.reasons || [];
-            }
-          } catch (e) { /* 本文が JSON でない場合は既定メッセージのまま */ }
-          showError(msg, reasons);
-          return;
-        }
-
-        const data = await response.json();
-        updateProgress(100, "レポート生成完了！", "すべての成果物の準備が整いました");
-
-        setTimeout(() => {
-          progressCard.classList.add('hidden');
-          resultCard.classList.remove('hidden');
-
-          document.getElementById('resultTitle').innerText = `【${area}】${theme} Top${data.spots_count || count} レポート完成！`;
-          // 住所を確認できたスポットが無い場合は地図を作らないため、枠ごと隠す
-          const hasMap = data.mapped_count === undefined || data.mapped_count > 0;
-          document.getElementById('mapContainer').classList.toggle('hidden', !hasMap);
-          if (hasMap) document.getElementById('mapImg').src = data.map_url;
-          document.getElementById('mobileDocxLink').href = data.mobile_docx_url;
-          document.getElementById('pcDocxLink').href = data.pc_docx_url;
-          document.getElementById('zipLink').href = data.zip_url;
-          document.getElementById('csvLink').href = data.csv_url;
-
-          const driveNote = document.getElementById('driveNote');
-          if (data.drive_url) {
-            const driveBtn = document.getElementById('driveLink');
-            driveBtn.href = data.drive_url;
-            driveBtn.classList.remove('hidden');
-            driveNote.classList.add('hidden');
-          } else if (data.drive_status && data.drive_status !== 'uploaded') {
-            driveNote.innerText = 'Google ドライブ納品: ' + data.drive_status;
-            driveNote.classList.remove('hidden');
-          }
-
-          const meta = [];
-          if (data.spots_count < data.requested_count) {
-            meta.push(`検索で確認できたのは ${data.spots_count} 件でした（要求 ${data.requested_count} 件）`);
-          }
-          if (data.address_backfilled_count) {
-            meta.push(`住所を追加取得で補完 ${data.address_backfilled_count} 件`);
-          }
-          if (data.area_excluded_count) {
-            meta.push(`指定エリア外の ${data.area_excluded_count} 件を除外`);
-          }
-          if (data.area_unverified_count) {
-            meta.push(`エリア未確認 ${data.area_unverified_count} 件（住所を確認できず）`);
-          }
-          if (typeof data.mapped_count === 'number' && data.mapped_count < data.spots_count) {
-            meta.push(`住所を確認できたのは ${data.mapped_count}/${data.spots_count} 件（地図はこの分のみ）`);
-          }
-          if (data.sources_count) meta.push(`参照した出典 ${data.sources_count} 件をレポート巻末に記載`);
-          if (data.elapsed_seconds) meta.push(`所要 ${data.elapsed_seconds} 秒`);
-          document.getElementById('resultMeta').innerText = meta.join(' / ');
-        }, 300);
-
-      } catch (err) {
-        clearInterval(animInterval);
-        showError(err.message || String(err), []);
-      }
-    });
-
-    function showError(message, reasons) {
-      progressCard.classList.add('hidden');
-      resultCard.classList.add('hidden');
-      form.classList.add('hidden');
-      document.getElementById('errorMessage').innerText = message;
-      const ul = document.getElementById('errorReasons');
-      ul.innerHTML = '';
-      (reasons || []).forEach((r) => {
-        const li = document.createElement('li');
-        li.innerText = r;
-        ul.appendChild(li);
-      });
-      document.getElementById('errorCard').classList.remove('hidden');
-    }
-
-    function updateProgress(percent, title, detail) {
-      document.getElementById('progressBar').style.width = percent + '%';
-      document.getElementById('statusTitle').innerText = title;
-      document.getElementById('statusDetail').innerText = detail;
-    }
-
-    function resetForm() {
-      form.classList.remove('hidden');
-      resultCard.classList.add('hidden');
-      progressCard.classList.add('hidden');
-      document.getElementById('errorCard').classList.add('hidden');
-    }
-  </script>
+  <script src="/static/vendor/leaflet/leaflet.js?v=1.9.4" defer></script>
+  <script src="/static/app.js?v=__ASSET_VERSION__" defer></script>
 </body>
 </html>

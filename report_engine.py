@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
+import exports
 from geocoding import geocode_address
 
 import docx
@@ -570,8 +571,11 @@ def create_csv_report(data: dict, output_path: Path):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     headers = [
         "No", "施設・店舗名", "カテゴリー", "総合評価", "クチコミ件数",
-        "住所", "公式/予約URL", "特徴キーワード", "詳細料金体系", "混雑ピーク時間", "代表クチコミ要約"
+        "住所", "公式/予約URL", "特徴キーワード", "詳細料金体系", "混雑ピーク時間", "代表クチコミ要約",
+        # ここから下は v4 で追加。緯度・経度があると Google マイマップ等へそのまま取り込める。
+        "最寄駅", "営業時間", "緯度", "経度", "GoogleマップURL", "エリア確認",
     ]
+    area_match_labels = {"address": "住所一致", "proximity": "近接確認", "unverified": "未確認"}
     with open(output_path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(headers)
@@ -581,6 +585,7 @@ def create_csv_report(data: dict, output_path: Path):
             peak = f"{pop.get('peak_time', '-')} (閑散: {pop.get('quiet_time', '-')})"
             revs = s.get("reviews", [])
             first_rev = revs[0] if revs else "-"
+            has_coords = bool(s.get("geocoded")) and s.get("lat") is not None and s.get("lon") is not None
             writer.writerow([
                 idx + 1,
                 safe_nfc(s.get("name")),
@@ -592,7 +597,14 @@ def create_csv_report(data: dict, output_path: Path):
                 safe_nfc(topics),
                 safe_nfc(s.get("pricing")),
                 safe_nfc(peak),
-                safe_nfc(first_rev)
+                safe_nfc(first_rev),
+                safe_nfc(s.get("nearest_station")),
+                safe_nfc(s.get("hours")),
+                # 座標は住所を実際に解決できたスポットだけに出す (推測の座標は書かない)
+                f"{float(s['lat']):.6f}" if has_coords else "",
+                f"{float(s['lon']):.6f}" if has_coords else "",
+                make_google_maps_url(safe_nfc(s.get("name")), safe_nfc(s.get("address"))),
+                area_match_labels.get(str(s.get("area_match") or ""), ""),
             ])
 
 
@@ -1091,11 +1103,28 @@ def generate_full_report_pack(data: dict, output_dir: Path) -> dict:
     # 5. Mobile Word
     create_docx_report_mobile(data, mobile_docx_path, map_image_path=map_path)
 
+    # 6. 他のアプリへ持ち出す形式 (対話地図HTML / GeoJSON / KML / Markdown)。
+    #    ここが失敗しても Word・CSV は既に出来ているので、調査全体は失敗にしない。
+    base_name = f"【{area_fn}】{theme_fn}{count_str}"
+    extra_paths = {"html_path": None, "geojson_path": None, "kml_path": None, "markdown_path": None}
+    writers = (
+        ("html_path", f"{base_name}地図つきレポート_{date_str}.html", exports.write_standalone_html),
+        ("geojson_path", f"{base_name}スポット_{date_str}.geojson", exports.write_geojson),
+        ("kml_path", f"{base_name}スポット_Googleマイマップ用_{date_str}.kml", exports.write_kml),
+        ("markdown_path", f"{base_name}調査ノート_{date_str}.md", exports.write_markdown),
+    )
+    for key, name, writer in writers:
+        try:
+            extra_paths[key] = writer(data, output_dir / name)
+        except Exception as e:
+            print(f"[Warning] {name} の生成をスキップ: {type(e).__name__}: {e}", file=sys.stderr)
+
     return {
         "folder_name": folder_name,
         "docx_path": docx_path,
         "mobile_docx_path": mobile_docx_path,
         "csv_path": csv_path,
         "map_path": map_path,
-        "data_json": output_dir / "data.json"
+        "data_json": output_dir / "data.json",
+        **extra_paths,
     }
