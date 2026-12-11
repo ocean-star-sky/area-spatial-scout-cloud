@@ -117,6 +117,8 @@ def test_ungrounded_response_carries_no_reviews(monkeypatch):
 
     実測 (9/20 五反田×韓国料理): 検索クエリ 0件 / 出典 0件 のまま成果物になっていた。
     """
+    # 出典ページの確認で偶然落ちないようにし、「裏取りなしなら載せない」だけを検証する
+    monkeypatch.setattr(research_engine, "REVIEW_SOURCE_CHECK_ENABLED", False)
     monkeypatch.setattr(research_engine, "call_gemini", lambda *a, **k: {})
     monkeypatch.setattr(
         research_engine,

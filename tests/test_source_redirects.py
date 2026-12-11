@@ -92,6 +92,7 @@ def test_research_result_carries_resolved_sources(monkeypatch, heads):
     body = json.dumps({"spots": [{"name": "検索済みサウナ", "reviews": [{"text": "水風呂が良い", "source_url": R1}]}]}, ensure_ascii=False)
     monkeypatch.setattr(research_engine, "ADDRESS_BACKFILL_ENABLED", False)
     monkeypatch.setattr(research_engine, "REVIEW_BACKFILL_ENABLED", False)
+    monkeypatch.setattr(research_engine, "REVIEW_SOURCE_CHECK_ENABLED", False)
     monkeypatch.setattr(research_engine, "call_gemini", lambda *a, **k: {})
     monkeypatch.setattr(
         research_engine,

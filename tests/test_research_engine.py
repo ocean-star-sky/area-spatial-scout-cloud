@@ -26,6 +26,7 @@ def _no_address_backfill(monkeypatch):
     """
     monkeypatch.setattr(research_engine, "ADDRESS_BACKFILL_ENABLED", False)
     monkeypatch.setattr(research_engine, "REVIEW_BACKFILL_ENABLED", False)
+    monkeypatch.setattr(research_engine, "REVIEW_SOURCE_CHECK_ENABLED", False)
 
 
 class _FakeResponse(io.BytesIO):

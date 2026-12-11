@@ -1,0 +1,183 @@
+"""口コミの出典ページを開いて、その施設のページかを確かめる。
+
+実測 (12/11 新橋×サウナ): 出典つきの声 39 件を 1 件ずつ開いたところ 13 件が
+  存在しないページ (404) 5 件 / 存在しないドメイン 3 件 / 画像 URL 4 件 / 別の施設のページ 1 件
+だった (楽天トラベルの出典が「ニャー助のホテルん」という別のホテル)。出典 URL は Gemini が
+応答の文章に自分で書いたもので、実際に読んだページとは限らない。
+"""
+
+import pytest
+
+import research_engine
+from research_engine import _name_keys, judge_review_source, verify_review_sources
+
+LONG = "。" * 300  # 確認画面ではない、ふつうの長さの本文
+
+
+def page(text="", status=200, ctype="text/html; charset=utf-8"):
+    return status, ctype, text + LONG
+
+
+@pytest.mark.parametrize(
+    "name,page_text",
+    [
+        ("レンブラントキャビン＆スパ新橋", "レンブラントキャビン&スパ新橋のクチコミ・評判一覧"),
+        ("オアシスサウナ アスティル", "オアシスサウナアスティル[港区]のサ活"),
+        ("ライオンサウナ新橋", "ライオンサウナ新橋 (レンブラントキャビン&スパ新橋内)"),
+        ("En（えん） 【旧 カーポラヴォーロ】", "En（えん）高田馬場のイタリアン"),
+        ("BAN SAUNA GINZA EAST.", "BAN SAUNA GINZA / 超穴場のハイクオリティサウナ"),
+        ("91° SAUNA", "91°SAUNA(東京都中央区) - サウナイキタイ"),
+        ("ＯＬＤ ＲＯＯＫＩＥ", "Old Rookie Sauna 銀座"),
+    ],
+)
+def test_facility_name_on_the_page_is_recognised(name, page_text):
+    assert judge_review_source(name, page(page_text)) == (True, "施設名を確認")
+
+
+def test_another_facilitys_page_is_rejected():
+    """楽天トラベルの出典が別のホテルのページだった実例"""
+    ok, why = judge_review_source(
+        "レンブラントキャビン＆スパ新橋", page("ニャー助のホテルん【Vacation STAY提供】 クチコミ・感想・情報【楽天トラベル】")
+    )
+    assert not ok and "別の施設" in why
+
+
+@pytest.mark.parametrize("name", ["SPA&SAUNA コリドーの湯", "銀座 スパ&サウナ", "サウナ 新橋"])
+def test_generic_words_alone_do_not_count_as_a_match(name):
+    """「サウナ」「銀座」が載っているだけのページを、その施設のページとはみなさない"""
+    keys = _name_keys(name)
+    ok, _ = judge_review_source(name, page("銀座と新橋のサウナ・スパ・温泉まとめ"))
+    assert "サウナ" not in keys and "銀座" not in keys
+    if name != "SPA&SAUNA コリドーの湯":
+        assert not ok
+
+
+@pytest.mark.parametrize(
+    "fetched,expected_ok,reason_part",
+    [
+        (None, False, "取得できないドメイン"),
+        ((404, "", ""), False, "存在しない"),
+        ((410, "", ""), False, "存在しない"),
+        ((200, "image/jpeg", ""), False, "画像"),
+        ((403, "", ""), True, "確認できない"),
+        ((429, "", ""), True, "確認できない"),
+        ((503, "", ""), True, "確認できない"),
+        ((0, "", ""), True, "確認できない"),
+        ((202, "text/html", "Please wait"), True, "確認できない"),
+        ((200, "application/pdf", ""), True, "確認できない"),
+    ],
+)
+def test_verdicts_by_kind_of_answer(fetched, expected_ok, reason_part):
+    ok, why = judge_review_source("オアシスサウナ アスティル", fetched)
+    assert ok is expected_ok
+    assert reason_part in why
+
+
+@pytest.fixture
+def pages(monkeypatch):
+    """出典ページの取得を差し替える。is_public_http_url は .invalid ドメインだけ拒否する。"""
+    state = {"table": {}, "fetched": []}
+
+    def _fake_fetch(url):
+        state["fetched"].append(url)
+        return state["table"].get(url, (404, "", ""))
+
+    monkeypatch.setattr(research_engine, "_fetch_source_page", _fake_fetch)
+    monkeypatch.setattr(research_engine, "is_public_http_url", lambda url: not url.split("/")[2].endswith(".invalid"))
+    monkeypatch.setattr(research_engine, "REVIEW_SOURCE_CHECK_ENABLED", True)
+    return state
+
+
+def test_only_reviews_with_a_matching_or_unverifiable_page_are_kept(pages):
+    pages["table"] = {
+        "https://ok.example/astil": page("オアシスサウナ アスティルの口コミ"),
+        "https://other.example/hotel": page("ニャー助のホテルん"),
+        "https://blocked.example/x": (202, "text/html", ""),
+        "https://img.example/a.jpg": (200, "image/jpeg", ""),
+    }
+    spot = {
+        "name": "オアシスサウナ アスティル",
+        "reviews": ["一致", "別施設", "確認できない", "画像", "404", "存在しないドメイン"],
+        "review_sources": [
+            "https://ok.example/astil", "https://other.example/hotel", "https://blocked.example/x",
+            "https://img.example/a.jpg", "https://gone.example/404", "https://www.niftyonsen.invalid/r",
+        ],
+    }
+
+    removed = verify_review_sources([spot])
+
+    assert removed == 4
+    assert spot["reviews"] == ["一致", "確認できない"]
+    assert spot["review_sources"] == ["https://ok.example/astil", "https://blocked.example/x"]
+    assert "https://www.niftyonsen.invalid/r" not in pages["fetched"], "取得を許可しない URL は開かない"
+
+
+def test_each_url_is_fetched_once_but_judged_per_spot(pages):
+    """同じページでも、施設名が載っている施設の口コミだけが残る"""
+    pages["table"] = {"https://list.example/": page("アスティルの口コミ")}
+    spots = [
+        {"name": "アスティル", "reviews": ["A"], "review_sources": ["https://list.example/"]},
+        {"name": "ライオンサウナ新橋", "reviews": ["B"], "review_sources": ["https://list.example/"]},
+    ]
+
+    assert verify_review_sources(spots) == 1
+    assert pages["fetched"] == ["https://list.example/"]
+    assert spots[0]["reviews"] == ["A"] and spots[1]["reviews"] == []
+
+
+def test_can_be_disabled(pages, monkeypatch):
+    monkeypatch.setattr(research_engine, "REVIEW_SOURCE_CHECK_ENABLED", False)
+    spot = {"name": "X", "reviews": ["A"], "review_sources": ["https://gone.example/404"]}
+    assert verify_review_sources([spot]) == 0
+    assert spot["reviews"] == ["A"] and pages["fetched"] == []
+
+
+def test_research_drops_reviews_whose_source_does_not_hold_up(monkeypatch, pages):
+    import json
+
+    pages["table"] = {"https://sauna.example/astil": page("オアシスサウナ アスティル")}
+    body = json.dumps({"spots": [{"name": "オアシスサウナ アスティル", "reviews": [
+        {"text": "本物", "source_url": "https://sauna.example/astil"},
+        {"text": "404 の出典", "source_url": "https://sauna.example/none"},
+    ]}]}, ensure_ascii=False)
+    monkeypatch.setattr(research_engine, "ADDRESS_BACKFILL_ENABLED", False)
+    monkeypatch.setattr(research_engine, "REVIEW_BACKFILL_ENABLED", False)
+    monkeypatch.setattr(research_engine, "call_gemini", lambda *a, **k: {})
+    monkeypatch.setattr(research_engine, "_extract_text_and_sources", lambda _res: ("```json " + body + " ```", [], ["新橋 サウナ"]))
+
+    data = research_engine.run_autonomous_research(area="新橋", theme="サウナ", count=3, api_key="k")
+
+    assert data["spots"][0]["reviews"] == ["本物"]
+    assert data["meta"]["reviews_source_rejected"] == 1
+    assert data["meta"]["reviews_total"] == 1
+
+
+@pytest.mark.parametrize("charset", ["windows-31j", "Shift_JIS", "MS932"])
+def test_japanese_legacy_charsets_are_decoded(monkeypatch, charset):
+    """じゃらんは windows-31j を名乗る。読み違えると本物のページを「別施設」と判定してしまう。"""
+    html_bytes = "<html><title>レンブラントキャビン＆スパ新橋のクチコミ①</title></html>".encode("cp932")
+
+    class _Res:
+        status = 200
+        headers = __import__("email.message", fromlist=["Message"]).Message()
+
+        def __init__(self):
+            self.headers["Content-Type"] = f"text/html;charset={charset}"
+
+        def read(self, n):
+            return html_bytes
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            return _Res()
+
+    monkeypatch.setattr(research_engine.urllib.request, "build_opener", lambda *a: _Opener())
+    status, ctype, text = research_engine._fetch_source_page("https://www.jalan.example/yad/kuchikomi/")
+    assert status == 200
+    assert "レンブラントキャビン＆スパ新橋のクチコミ①" in text

@@ -80,6 +80,17 @@ GROUNDING_REDIRECT_PREFIX = "https://vertexaisearch.cloud.google.com/grounding-a
 REDIRECT_RESOLVE_TIMEOUT = 5.0
 REDIRECT_RESOLVE_WORKERS = 8
 
+# 口コミの出典ページを実際に開いて、その施設のページかを確かめる。
+# 実測 (12/11 新橋×サウナ): 出典つきの声 39 件中 13 件の出典が、存在しないページ (404) 5 件・
+# 存在しないドメイン 3 件・画像 URL 4 件・別の施設のページ 1 件だった。出典 URL は Gemini が
+# 応答の文章に自分で書いたもので、実際に読んだページとは限らないため。
+REVIEW_SOURCE_CHECK_ENABLED = os.environ.get("REVIEW_SOURCE_CHECK", "1") != "0"
+SOURCE_CHECK_TIMEOUT = 6.0
+SOURCE_CHECK_MAX_BYTES = 768 * 1024
+SOURCE_CHECK_WORKERS = 8
+# 本文がこれより短い 2xx 応答は、自動アクセス向けの確認画面などとみなし「確認できない」扱いにする
+SOURCE_CHECK_MIN_TEXT = 200
+
 # 公式サイトから OGP 画像を拾うときの制限。HTML は先頭だけ読めば meta に届く。
 OG_FETCH_TIMEOUT = 5.0
 OG_HTML_MAX_BYTES = 512 * 1024
@@ -201,6 +212,150 @@ def resolve_source_urls(spots: list[dict], sources: list[dict]) -> int:
                 replaced += 1
     print(f"[Source] 転送用 URL {len(ordered)}種のうち {sum(1 for k, v in resolved.items() if k != v)}種を実際のページに置き換えました")
     return replaced
+
+
+_NAME_PUNCT_RE = re.compile(r"[\s&・.,'’\"_/!?~〜()\[\]【】「」『』|:：;；\-–—#＃+＊*]+")
+_PAREN_RE = re.compile(r"[（(【\[].*?[)）】\]]")
+# 施設名の照合で、それだけでは決め手にならない語 (業態・地名・店舗の区別)
+_GENERIC_NAME_TOKENS = {
+    "sauna", "spa", "サウナ", "スパ", "温泉", "銭湯", "カフェ", "cafe", "coffee", "hotel", "ホテル",
+    "ginza", "shinbashi", "shimbashi", "tokyo", "east", "west", "north", "south",
+    "銀座", "新橋", "東京", "本店", "支店", "別館", "新館", "店",
+}
+_SCRIPT_STYLE_RE = re.compile(r"<(script|style|noscript)\b.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+_TAG_RE = re.compile(r"<[^>]+>")
+_CHARSET_ALIASES = {"windows-31j": "cp932", "shift_jis": "cp932", "shift-jis": "cp932", "sjis": "cp932", "x-sjis": "cp932", "ms932": "cp932"}
+_META_CHARSET_RE = re.compile(rb"charset\s*=\s*[\"']?\s*([A-Za-z0-9_\-]+)", re.IGNORECASE)
+
+
+def _name_fold(text: str) -> str:
+    """施設名の照合用の正規化 (全角/半角・大小文字・記号と空白の揺れを吸収)"""
+    return _NAME_PUNCT_RE.sub("", unicodedata.normalize("NFKC", str(text or "")).casefold())
+
+
+def _name_keys(name: str) -> list[str]:
+    """ページ本文に現れれば「その施設のページ」とみなす手がかりの一覧。"""
+    raw = unicodedata.normalize("NFKC", str(name or ""))
+    keys = []
+    # 全体 / 括弧を全部除いたもの / 【旧 …】のような注記だけ除いたもの (「En（えん）」の読みは残す)
+    for variant in (raw, _PAREN_RE.sub(" ", raw), re.sub(r"[【\[].*?[】\]]", " ", raw)):
+        key = _name_fold(variant)
+        if len(key) >= 3:
+            keys.append(key)
+    # 括弧の中 (旧店名など) と、空白で区切られた語のうち固有のもの
+    pieces = re.split(r"[\s　/・()（）【】\[\]]+", raw)
+    for piece in pieces:
+        key = _name_fold(piece)
+        if not key or key in _GENERIC_NAME_TOKENS:
+            continue
+        minimum = 5 if key.isascii() else 3
+        if len(key) >= minimum:
+            keys.append(key)
+    # 「BAN SAUNA GINZA EAST.」のように語が全て一般語なら、先頭からの連結を手がかりにする
+    words = [_name_fold(w) for w in pieces if _name_fold(w)]
+    for n in range(len(words) - 1, 1, -1):
+        joined = "".join(words[:n])
+        if len(joined) >= 6:
+            keys.append(joined)
+    return list(dict.fromkeys(keys))
+
+
+def _fetch_source_page(url: str) -> tuple[int, str, str]:
+    """出典ページを取得し (ステータス, Content-Type, 本文テキスト) を返す。通信の失敗は 0。
+
+    転送は 1 ホップずつ is_public_http_url に通す (内部アドレスへ誘導されたら止める)。
+    """
+    opener = urllib.request.build_opener(_ValidatedRedirect)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "ja,en;q=0.5",
+    })
+    try:
+        with opener.open(req, timeout=SOURCE_CHECK_TIMEOUT) as res:
+            status = getattr(res, "status", 200) or 200
+            ctype = (res.headers.get("Content-Type") or "").lower()
+            if ctype and "html" not in ctype:
+                return status, ctype, ""
+            raw = res.read(SOURCE_CHECK_MAX_BYTES)
+            charset = res.headers.get_content_charset()
+    except urllib.error.HTTPError as e:
+        return e.code, "", ""
+    except Exception:
+        return 0, "", ""
+    if not charset:
+        m = _META_CHARSET_RE.search(raw[:4096])
+        charset = m.group(1).decode("ascii", "ignore") if m else "utf-8"
+    # 実測: じゃらんは Content-Type で windows-31j を名乗る (Python の名前は cp932)。
+    # Shift_JIS 宣言のページも機種依存文字 (①・髙 など) を含むことが多いので cp932 で読む。
+    charset = _CHARSET_ALIASES.get(charset.strip().lower(), charset.strip())
+    try:
+        doc = raw.decode(charset, errors="ignore")
+    except LookupError:
+        doc = raw.decode("utf-8", errors="ignore")
+    text = html.unescape(_TAG_RE.sub(" ", _SCRIPT_STYLE_RE.sub(" ", doc)))
+    return status, ctype or "text/html", text
+
+
+def judge_review_source(name: str, page: tuple[int, str, str] | None) -> tuple[bool, str]:
+    """取得した出典ページから、その口コミを載せてよいかを決める。(載せるか, 理由)。
+
+    page が None は「URL として取得を許可できない」(存在しないドメイン・内部アドレスなど)。
+    断られた・時間切れなど確かめられないときは載せる (確かめようがない大手サイトを一律に落とさない)。
+    """
+    if page is None:
+        return False, "取得できないドメイン"
+    status, ctype, text = page
+    if status in (404, 410):
+        return False, "存在しないページ"
+    if status == 0 or status >= 400:
+        return True, "確認できない (アクセス拒否・時間切れ)"
+    if ctype.startswith("image/"):
+        return False, "画像 (ページではない)"
+    if "html" not in ctype:
+        return True, "確認できない (HTML 以外)"
+    folded = _name_fold(text)
+    if len(folded) < SOURCE_CHECK_MIN_TEXT:
+        return True, "確認できない (本文が読めない)"
+    if any(key in folded for key in _name_keys(name)):
+        return True, "施設名を確認"
+    return False, "施設名がページにない (別の施設の可能性)"
+
+
+def verify_review_sources(spots: list[dict]) -> int:
+    """口コミの出典ページを開いて確かめ、載せられないものを外す。外した件数を返す。"""
+    if not REVIEW_SOURCE_CHECK_ENABLED:
+        return 0
+    urls = sorted({u for s in spots for u in (s.get("review_sources") or []) if has_review_source(u)})
+    if not urls:
+        return 0
+
+    def _load(url: str):
+        if not is_public_http_url(url):
+            return url, None
+        return url, _fetch_source_page(url)
+
+    with ThreadPoolExecutor(max_workers=min(SOURCE_CHECK_WORKERS, len(urls))) as pool:
+        pages = dict(pool.map(_load, urls))
+
+    removed = 0
+    reasons: dict[str, int] = {}
+    for spot in spots:
+        normalize_spot_reviews(spot)
+        kept_texts, kept_sources = [], []
+        for text, url in zip(spot["reviews"], spot["review_sources"], strict=True):
+            ok, why = judge_review_source(spot.get("name", ""), pages.get(url)) if has_review_source(url) else (False, "出典なし")
+            reasons[why] = reasons.get(why, 0) + 1
+            if ok:
+                kept_texts.append(text)
+                kept_sources.append(url)
+            else:
+                removed += 1
+        spot["reviews"] = kept_texts
+        spot["review_sources"] = kept_sources
+    summary = " / ".join(f"{k} {v}件" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]))
+    print(f"[Source Check] 出典ページ {len(urls)}件を確認し、口コミ {removed}件を外しました ({summary})")
+    return removed
 
 
 def download_and_crop_image(url: str, output_path: Path, target_w: int = 1200, target_h: int = 800) -> bool:
@@ -1063,6 +1218,7 @@ def run_autonomous_research(
 
     unsourced_dropped = 0
     sources_resolved = 0
+    sources_rejected = 0
     if grounded:
         unsourced_dropped = sum(drop_unsourced_reviews(s) for s in data["spots"])
         if unsourced_dropped:
@@ -1070,6 +1226,9 @@ def run_autonomous_research(
         _notify(progress, "reviews", f"{len(data['spots'])} 件の利用者の声を出典つきで集めています")
         reviews_added = backfill_reviews(data["spots"], area, theme, key, models)
         sources_resolved = resolve_source_urls(data["spots"], sources)
+        if REVIEW_SOURCE_CHECK_ENABLED and any(s.get("reviews") for s in data["spots"]):
+            _notify(progress, "reviews", "口コミの出典ページを開いて、施設のページか確かめています")
+        sources_rejected = verify_review_sources(data["spots"])
     else:
         # 検索が走っていない応答の「利用者の声」は実在の裏取りが無い。載せない。
         dropped = sum(len(s["reviews"]) for s in data["spots"])
@@ -1094,6 +1253,7 @@ def run_autonomous_research(
     meta["reviews_backfilled_count"] = reviews_added
     meta["reviews_unsourced_dropped"] = unsourced_dropped
     meta["source_redirects_resolved"] = sources_resolved
+    meta["reviews_source_rejected"] = sources_rejected
     meta["reviews_total"] = sum(len(s.get("reviews") or []) for s in data["spots"])
     meta["area_verified_count"] = sum(1 for s in data["spots"] if s.get("area_match") in ("address", "proximity"))
     meta["area_unverified_count"] = sum(1 for s in data["spots"] if s.get("area_match") == "unverified")
