@@ -282,6 +282,20 @@ MUTATIONS = [
         "tests/test_source_check.py",
     ),
     (
+        "数字と記号だけの語 (91° など) を施設名の手がかりにする",
+        "research_engine.py",
+        "    keys = [k for k in keys if sum(unicodedata.category(c).startswith(\"L\") for c in k) >= 2]\n",
+        "",
+        "tests/test_source_check.py",
+    ),
+    (
+        "検索結果の URL を出典として残す",
+        "research_engine.py",
+        "        if is_search_result_url(url):\n            return url, \"search\"\n",
+        "",
+        "tests/test_source_check.py::test_search_result_source_is_rejected_without_opening_it",
+    ),
+    (
         "出典ページを確かめない",
         "research_engine.py",
         "        sources_rejected = verify_review_sources(data[\"spots\"])",

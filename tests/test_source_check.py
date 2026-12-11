@@ -210,3 +210,38 @@ def test_dropped_sources_are_logged_with_their_url(pages, capsys):
     out = capsys.readouterr().out
     assert "外した出典: オアシスサウナ アスティル | 施設名がページにない" in out
     assert "https://other.example/hotel" in out
+
+
+def test_digits_and_symbols_alone_are_not_a_name():
+    """実測 (12/11): 「91° SAUNA」の照合語に「91°」が入り、温度を書いた別施設のページでも一致していた"""
+    assert "91°" not in _name_keys("91° SAUNA")
+    ok, _ = judge_review_source("91° SAUNA", page("当店の高温サウナは91°、水風呂は14°です。"))
+    assert not ok
+    assert judge_review_source("91° SAUNA", page("91° SAUNA (銀座) のサ活"))[0]
+
+
+@pytest.mark.parametrize(
+    "url,is_search",
+    [
+        ("https://search.google.com/search/reviews?q=オアシスサウナ+アスティル+新橋+口コミ", True),
+        ("https://www.google.com/search?q=ライオンサウナ新橋", True),
+        ("https://www.bing.com/search?q=x", True),
+        ("https://search.yahoo.co.jp/search?p=x&q=x", True),
+        ("https://www.google.com/maps/place/x", False),
+        ("https://maps.google.com/?cid=123", False),
+        ("https://sauna-ikitai.com/saunas/1889/posts", False),
+        ("https://note.com/search?q=x", False),
+    ],
+)
+def test_search_result_urls_are_recognised(url, is_search):
+    assert research_engine.is_search_result_url(url) is is_search
+
+
+def test_search_result_source_is_rejected_without_opening_it(pages):
+    """検索語に施設名が入るので、開くと「施設名を確認」になってしまう"""
+    url = "https://search.google.com/search/reviews?q=オアシスサウナ+アスティル+新橋+口コミ"
+    pages["table"] = {url: page("オアシスサウナ アスティル 新橋 口コミ - Google 検索")}
+    spot = {"name": "オアシスサウナ アスティル", "reviews": ["A"], "review_sources": [url]}
+
+    assert verify_review_sources([spot]) == 1
+    assert spot["reviews"] == [] and pages["fetched"] == []

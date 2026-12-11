@@ -258,6 +258,8 @@ def _name_keys(name: str) -> list[str]:
         joined = "".join(words[:n])
         if len(joined) >= 6:
             keys.append(joined)
+    # 「91°」のように数字と記号だけの語は、温度や番地としてどのページにも出てくるので使わない
+    keys = [k for k in keys if sum(unicodedata.category(c).startswith("L") for c in k) >= 2]
     return list(dict.fromkeys(keys))
 
 
@@ -309,7 +311,29 @@ _GONE_PHRASES = tuple(
 )
 
 
-def judge_review_source(name: str, page: tuple[int, str, str] | None) -> tuple[bool, str]:
+_SEARCH_HOSTS = ("google.", "bing.com", "search.yahoo.", "duckduckgo.com")
+
+
+def is_search_result_url(url: str) -> bool:
+    """検索エンジンの検索結果ページか。検索語に施設名が入るので、開くと施設名が「見つかって」しまう。
+
+    実測 (12/11 新橋×サウナ): 口コミ 4 件の出典が
+    https://search.google.com/search/reviews?q=オアシスサウナ+アスティル+新橋+口コミ だった。
+    """
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if not any(h in host for h in _SEARCH_HOSTS):
+        return False
+    # Google マップの施設ページ (maps.google.com/?cid= など) は検索結果ではない
+    if host.startswith("maps.") or parsed.path.startswith("/maps"):
+        return False
+    return "/search" in parsed.path or "q=" in parsed.query
+
+
+def judge_review_source(name: str, page: tuple[int, str, str] | str | None) -> tuple[bool, str]:
     """取得した出典ページから、その口コミを載せてよいかを決める。(載せるか, 理由)。
 
     page が None は「URL として取得を許可できない」(存在しないドメイン・内部アドレスなど)。
@@ -317,6 +341,8 @@ def judge_review_source(name: str, page: tuple[int, str, str] | None) -> tuple[b
     """
     if page is None:
         return False, "取得できないドメイン"
+    if page == "search":
+        return False, "検索結果の URL (出典ではない)"
     status, ctype, text = page
     if status in (404, 410):
         return False, "存在しないページ"
@@ -347,6 +373,8 @@ def verify_review_sources(spots: list[dict]) -> int:
         return 0
 
     def _load(url: str):
+        if is_search_result_url(url):
+            return url, "search"
         if not is_public_http_url(url):
             return url, None
         return url, _fetch_source_page(url)
