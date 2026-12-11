@@ -254,6 +254,27 @@ MUTATIONS = [
         "tests/test_no_fabrication.py::test_ungrounded_response_carries_no_reviews",
     ),
     (
+        "出典の転送用 URL を置き換えない",
+        "research_engine.py",
+        "        sources_resolved = resolve_source_urls(data[\"spots\"], sources)",
+        "        sources_resolved = 0",
+        "tests/test_source_redirects.py::test_research_result_carries_resolved_sources",
+    ),
+    (
+        "転送用ホスト以外の URL にも問い合わせる",
+        "research_engine.py",
+        "    if not isinstance(url, str) or not url.startswith(GROUNDING_REDIRECT_PREFIX):\n        return url",
+        "    if not isinstance(url, str):\n        return url",
+        "tests/test_source_redirects.py::test_other_urls_are_left_alone_without_any_request",
+    ),
+    (
+        "http(s) 以外の転送先も採る",
+        "research_engine.py",
+        "    if 300 <= int(status or 0) < 400 and location.lower().startswith((\"http://\", \"https://\")):",
+        "    if 300 <= int(status or 0) < 400 and location:",
+        "tests/test_source_redirects.py",
+    ),
+    (
         "1 回目の応答の出典なしクチコミを外さない",
         "research_engine.py",
         "        unsourced_dropped = sum(drop_unsourced_reviews(s) for s in data[\"spots\"])",

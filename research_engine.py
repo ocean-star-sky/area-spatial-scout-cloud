@@ -73,6 +73,13 @@ REVIEW_BACKFILL_MAX = int(os.environ.get("REVIEW_BACKFILL_MAX", "20"))
 REVIEW_BACKFILL_BATCH = max(1, int(os.environ.get("REVIEW_BACKFILL_BATCH", "3")))
 REVIEW_BACKFILL_WORKERS = max(1, int(os.environ.get("REVIEW_BACKFILL_WORKERS", "4")))
 
+# Google 検索グラウンディングが返す出典は、Google の転送用 URL のことがある。
+# 実測 (12/11 新橋×サウナ): 出典つきの声 39 件中 11 件がこの形で、一覧に「vertexaisearch」としか出ず、
+# この URL は時間が経つと開けなくなることがある。収集時に転送先 (Location) を読み、実際のページに置き換える。
+GROUNDING_REDIRECT_PREFIX = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/"
+REDIRECT_RESOLVE_TIMEOUT = 5.0
+REDIRECT_RESOLVE_WORKERS = 8
+
 # 公式サイトから OGP 画像を拾うときの制限。HTML は先頭だけ読めば meta に届く。
 OG_FETCH_TIMEOUT = 5.0
 OG_HTML_MAX_BYTES = 512 * 1024
@@ -123,6 +130,77 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _head_without_redirect(url: str):
+    """転送を辿らずに HEAD を送り、(ステータス, Location) を返す。テストで差し替える。"""
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+    try:
+        with opener.open(req, timeout=REDIRECT_RESOLVE_TIMEOUT) as res:
+            return res.status, res.headers.get("Location")
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Location") if e.headers else None
+
+
+def resolve_grounding_redirect(url: str) -> str:
+    """Google の転送用 URL なら転送先の URL を返す。それ以外・失敗時は元の URL のまま。
+
+    問い合わせ先は Google の転送用ホストに限り、転送先そのものへはアクセスしない。
+    """
+    if not isinstance(url, str) or not url.startswith(GROUNDING_REDIRECT_PREFIX):
+        return url
+    try:
+        status, location = _head_without_redirect(url)
+    except Exception as e:
+        print(f"[Source] 転送先を確認できません ({type(e).__name__})。元の URL のまま扱います")
+        return url
+    location = (location or "").strip()
+    if 300 <= int(status or 0) < 400 and location.lower().startswith(("http://", "https://")):
+        if not location.startswith(GROUNDING_REDIRECT_PREFIX):
+            return location
+    return url
+
+
+def resolve_source_urls(spots: list[dict], sources: list[dict]) -> int:
+    """口コミの出典と調査の出典にある転送用 URL を、実際のページの URL に置き換える。
+
+    同じ URL は 1 回だけ問い合わせる。置き換えた件数 (延べ) を返す。
+    """
+    targets = set()
+    for spot in spots:
+        for url in spot.get("review_sources") or []:
+            if isinstance(url, str) and url.startswith(GROUNDING_REDIRECT_PREFIX):
+                targets.add(url)
+    for src in sources:
+        url = src.get("uri") if isinstance(src, dict) else None
+        if isinstance(url, str) and url.startswith(GROUNDING_REDIRECT_PREFIX):
+            targets.add(url)
+    if not targets:
+        return 0
+
+    ordered = sorted(targets)
+    with ThreadPoolExecutor(max_workers=min(REDIRECT_RESOLVE_WORKERS, len(ordered))) as pool:
+        resolved = dict(zip(ordered, pool.map(resolve_grounding_redirect, ordered), strict=True))
+
+    replaced = 0
+    for spot in spots:
+        urls = spot.get("review_sources")
+        if not isinstance(urls, list):
+            continue
+        for i, url in enumerate(urls):
+            new = resolved.get(url, url) if isinstance(url, str) else url
+            if new != url:
+                urls[i] = new
+                replaced += 1
+    for src in sources:
+        if isinstance(src, dict) and isinstance(src.get("uri"), str):
+            new = resolved.get(src["uri"], src["uri"])
+            if new != src["uri"]:
+                src["uri"] = new
+                replaced += 1
+    print(f"[Source] 転送用 URL {len(ordered)}種のうち {sum(1 for k, v in resolved.items() if k != v)}種を実際のページに置き換えました")
+    return replaced
 
 
 def download_and_crop_image(url: str, output_path: Path, target_w: int = 1200, target_h: int = 800) -> bool:
@@ -984,12 +1062,14 @@ def run_autonomous_research(
         normalize_spot_reviews(s)
 
     unsourced_dropped = 0
+    sources_resolved = 0
     if grounded:
         unsourced_dropped = sum(drop_unsourced_reviews(s) for s in data["spots"])
         if unsourced_dropped:
             print(f"[Research Engine] 出典の無いクチコミ {unsourced_dropped}件を掲載対象から外しました")
         _notify(progress, "reviews", f"{len(data['spots'])} 件の利用者の声を出典つきで集めています")
         reviews_added = backfill_reviews(data["spots"], area, theme, key, models)
+        sources_resolved = resolve_source_urls(data["spots"], sources)
     else:
         # 検索が走っていない応答の「利用者の声」は実在の裏取りが無い。載せない。
         dropped = sum(len(s["reviews"]) for s in data["spots"])
@@ -1013,6 +1093,7 @@ def run_autonomous_research(
     meta["grounding_status"] = "grounded" if grounded else "ungrounded"
     meta["reviews_backfilled_count"] = reviews_added
     meta["reviews_unsourced_dropped"] = unsourced_dropped
+    meta["source_redirects_resolved"] = sources_resolved
     meta["reviews_total"] = sum(len(s.get("reviews") or []) for s in data["spots"])
     meta["area_verified_count"] = sum(1 for s in data["spots"] if s.get("area_match") in ("address", "proximity"))
     meta["area_unverified_count"] = sum(1 for s in data["spots"] if s.get("area_match") == "unverified")
