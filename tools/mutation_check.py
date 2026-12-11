@@ -249,9 +249,23 @@ MUTATIONS = [
     (
         "未グラウンディングでもクチコミを載せる",
         "research_engine.py",
-        '    if grounded:\n        _notify(progress, "reviews",',
-        '    if True:\n        _notify(progress, "reviews",',
+        '    if grounded:\n        unsourced_dropped = sum(',
+        '    if True:\n        unsourced_dropped = sum(',
         "tests/test_no_fabrication.py::test_ungrounded_response_carries_no_reviews",
+    ),
+    (
+        "1 回目の応答の出典なしクチコミを外さない",
+        "research_engine.py",
+        "        unsourced_dropped = sum(drop_unsourced_reviews(s) for s in data[\"spots\"])",
+        "        unsourced_dropped = 0",
+        "tests/test_research_engine.py::test_grounded_reviews_without_a_source_are_not_kept",
+    ),
+    (
+        "画面で出典なしの記述も口コミとして数える",
+        "static/app.js",
+        "const sourcedReviews = (spot) => (spot.reviews || []).filter((r) => isHttp(r.source));",
+        "const sourcedReviews = (spot) => (spot.reviews || []);",
+        "tests/test_reports_api.py",
     ),
     (
         "出典の無いクチコミも採る (件数合わせの創作が通る)",

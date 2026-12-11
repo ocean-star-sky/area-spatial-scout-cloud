@@ -121,7 +121,9 @@ def test_ungrounded_response_carries_no_reviews(monkeypatch):
     monkeypatch.setattr(
         research_engine,
         "_extract_text_and_sources",
-        lambda _res: ('```json {"spots": [{"name": "裏取り無し鮨", "reviews": ["よかった", "また行きたい"]}]} ```', [], []),
+        # 出典 URL つきの形で返ってきても、検索が走っていなければ URL ごと裏取りが無い
+        lambda _res: ('```json {"spots": [{"name": "裏取り無し鮨", "reviews": ["よかった", '
+                      '{"text": "また行きたい", "source_url": "https://tabelog.example/r/1"}]}]} ```', [], []),
     )
 
     data = research_engine.run_autonomous_research(area="銀座", theme="鮨", count=3, api_key="dummy")
