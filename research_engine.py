@@ -656,6 +656,41 @@ def _extract_text_and_sources(res_json: dict) -> tuple[str, list[dict], list[str
     return text, sources, queries
 
 
+def describe_empty_response(res_json) -> str:
+    """本文が空だった Gemini 応答について、原因の手がかりを 1 行にまとめる (ログ用)。
+
+    finishReason (SAFETY / RECITATION / MAX_TOKENS など)、promptFeedback.blockReason、
+    部品の種類、トークン数を並べる。本文やキーは含めない。
+    """
+    if not isinstance(res_json, dict):
+        return f"応答が辞書ではない ({type(res_json).__name__})"
+    items = []
+    feedback = res_json.get("promptFeedback") or {}
+    if feedback.get("blockReason"):
+        items.append(f"blockReason={feedback['blockReason']}")
+    candidates = res_json.get("candidates") or []
+    items.append(f"candidates={len(candidates)}")
+    if candidates:
+        cand = candidates[0] if isinstance(candidates[0], dict) else {}
+        items.append(f"finishReason={cand.get('finishReason', '?')}")
+        if cand.get("finishMessage"):
+            items.append(f"finishMessage={str(cand['finishMessage'])[:120]}")
+        parts = (cand.get("content") or {}).get("parts") or []
+        kinds = sorted({k for part in parts if isinstance(part, dict) for k in part})
+        items.append(f"parts={len(parts)}" + (f"[{','.join(kinds)}]" if kinds else ""))
+        gm = cand.get("groundingMetadata") or {}
+        items.append(f"検索クエリ={len(gm.get('webSearchQueries') or [])}")
+    usage = res_json.get("usageMetadata") or {}
+    if usage:
+        items.append(
+            "tokens(入力/出力/思考)="
+            f"{usage.get('promptTokenCount', '?')}/{usage.get('candidatesTokenCount', 0)}/{usage.get('thoughtsTokenCount', 0)}"
+        )
+    if res_json.get("modelVersion"):
+        items.append(f"modelVersion={res_json['modelVersion']}")
+    return ", ".join(items)
+
+
 def _normalize_name(name: str) -> str:
     """施設名の照合用キー。全角/半角・空白・大小文字の揺れを吸収する。"""
     return unicodedata.normalize("NFKC", str(name or "")).replace(" ", "").replace("　", "").casefold()
@@ -1145,7 +1180,10 @@ def run_autonomous_research(
 
         cand_text, cand_sources, cand_queries = _extract_text_and_sources(res_json)
         if not cand_text:
-            reasons.append(f"{model}: 応答テキストが空")
+            # 実測 (12/11 プレビュー): flash-lite が 2 秒で空の応答を返し、理由がどこにも残らなかった
+            detail = describe_empty_response(res_json)
+            reasons.append(f"{model}: 応答テキストが空 ({detail})")
+            print(f"[Warning] モデル '{model}' の応答テキストが空です ({detail})")
             continue
 
         try:

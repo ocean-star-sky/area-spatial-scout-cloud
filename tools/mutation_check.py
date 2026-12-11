@@ -254,6 +254,20 @@ MUTATIONS = [
         "tests/test_no_fabrication.py::test_ungrounded_response_carries_no_reviews",
     ),
     (
+        "空の応答の理由をログに残さない",
+        "research_engine.py",
+        "            print(f\"[Warning] モデル '{model}' の応答テキストが空です ({detail})\")\n",
+        "",
+        "tests/test_empty_response_log.py",
+    ),
+    (
+        "空の応答の finishReason を記録しない",
+        "research_engine.py",
+        "        items.append(f\"finishReason={cand.get('finishReason', '?')}\")\n",
+        "",
+        "tests/test_empty_response_log.py",
+    ),
+    (
         "出典ページを確かめない",
         "research_engine.py",
         "        sources_rejected = verify_review_sources(data[\"spots\"])",
