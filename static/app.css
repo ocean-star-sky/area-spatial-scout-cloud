@@ -281,3 +281,32 @@ dialog h2 { margin: 0 0 4px; font-family: var(--mincho); font-size: 19px; }
   .map-wrap { position: static; }
   .spot { break-inside: avoid; }
 }
+
+/* 口コミ: カード内のプレビューと一覧ダイアログ */
+.rv-preview { margin-top: 12px; padding: 10px 12px 12px; background: var(--sunken); border-radius: 12px; }
+.rv-preview-head { display: flex; align-items: center; gap: 6px; font-size: 13.5px; }
+.rv-preview-head .icon { color: var(--pin); }
+.rv-preview ul { margin: 6px 0 10px; padding-left: 1.1em; font-size: 13.5px; line-height: 1.65; }
+.rv-preview li { margin: 3px 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+dialog.reviews-dialog { width: min(760px, calc(100vw - 24px)); max-width: none; max-height: calc(100dvh - 32px); padding: 0; overflow: hidden; }
+dialog.reviews-dialog[open] { display: flex; flex-direction: column; }
+.rv-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 12px 6px 20px; }
+.rv-head h2 { margin: 0; }
+.rv-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 20px 12px; border-bottom: 1px solid var(--line); }
+.rv-tools select { flex: 1 1 220px; min-width: 0; min-height: 42px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); padding: 4px 10px; font-size: 14px; }
+.rv-tools .search { flex: 2 1 240px; min-height: 42px; font-size: 15px; }
+.rv-body { overflow-y: auto; overscroll-behavior: contain; padding: 0 20px; flex: 1 1 auto; }
+.rv-group { padding: 14px 0; border-bottom: 1px solid var(--line); }
+.rv-group:last-child { border-bottom: 0; }
+.rv-spot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.rv-spot .no { flex: none; }
+.rv-list { margin: 10px 0 0; padding-left: 1.9em; }
+.rv-list li { margin: 0 0 12px; }
+.rv-list li::marker { color: var(--muted); font-weight: 700; font-size: 13px; }
+.rv-list p { margin: 0 0 2px; line-height: 1.75; }
+.rv-note { margin: 0; padding: 10px 20px 14px; border-top: 1px solid var(--line); }
+@media (max-width: 640px) {
+  dialog.reviews-dialog { width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; border: 0; }
+  .rv-head, .rv-tools, .rv-body, .rv-note { padding-left: 14px; padding-right: 14px; }
+}
+@media print { .rv-preview .btn { display: none !important; } }

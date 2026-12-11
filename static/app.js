@@ -42,6 +42,8 @@
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18z"/>',
     check: '<path d="m5 12 5 5 9-10"/>',
     route: '<circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H15a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h6.5"/>',
+    quote: '<path d="M4 5h16v11H10l-4 4v-4H4z"/><path d="M8 9h8"/><path d="M8 12h5"/>',
+    close: '<path d="M6 6l12 12"/><path d="M18 6 6 18"/>',
     out: '<path d="M14 5h5v5"/><path d="m19 5-8 8"/><path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/>',
   };
 
@@ -765,6 +767,7 @@
     mapState = null;
   }
 
+  const REVIEW_PREVIEW = 2; // カードに直接見せる口コミの件数 (残りは「口コミ一覧」で読む)
   const ratingNumber = (spot) => {
     const m = String(spot.rating || '').match(/([0-9]+(?:\.[0-9]+)?)/);
     return m ? parseFloat(m[1]) : -1;
@@ -930,9 +933,11 @@
         (spot.photos || []).length ? [
           h('img', { class: 'spot-photo', src: spot.photos[0].url, alt: `${spot.name} の写真`, loading: 'lazy', decoding: 'async' }),
           h('div', { class: 'caption', text: spot.photos[0].caption })] : null,
-        reviews.length ? h('details', { class: 'fold' },
-          h('summary', { text: `利用者の声（要約） ${reviews.length}件` }),
-          h('ul', null, reviews.map((r) => h('li', null, r.text, ' ', ext(r.source, '出典', 'small'))))) : null,
+        reviews.length ? h('div', { class: 'rv-preview' },
+          h('div', { class: 'rv-preview-head' }, icon('quote'), h('b', { text: `口コミ ${reviews.length}件` }), h('span', { class: 'small muted', text: '要約・出典つき' })),
+          h('ul', null, reviews.slice(0, REVIEW_PREVIEW).map((r) => h('li', { text: r.text }))),
+          h('button', { class: 'btn sm', type: 'button', onclick: () => openReviews(spot.sid) },
+            reviews.length > REVIEW_PREVIEW ? `${reviews.length}件すべてを一覧で見る` : '一覧で見る（出典つき）')) : null,
         canEdit ? h('div', { class: 'memo' }, (() => {
           const area = h('textarea', { class: 'input', rows: '2', maxlength: '500', placeholder: 'メモ（予約済み・行った感想 など）', 'aria-label': `${spot.name} のメモ` });
           area.value = note.memo || '';
@@ -949,6 +954,76 @@
           ext(spot.url, '公式サイト', 'btn sm')));
       cardOf.set(spot.sid, card);
       return card;
+    }
+
+    // ---- 口コミ一覧 (施設ごと / 全施設をまとめて、出典つきで読む)
+    const reviewTotal = spots.reduce((n, s) => n + (s.reviews || []).length, 0);
+    const hostOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch (e) { return ''; } };
+
+    function openReviews(startSid) {
+      const view = { sid: startSid || 'all', q: '' };
+      const body = h('div', { class: 'rv-body' });
+      const countEl = h('span', { class: 'small muted', role: 'status' });
+      const picker = h('select', { 'aria-label': '施設を選ぶ' },
+        h('option', { value: 'all', text: `すべての施設（${reviewTotal}件）` }),
+        spots.map((s) => h('option', { value: s.sid, text: `${s.rank}. ${s.name}（${(s.reviews || []).length}件）` })));
+      picker.value = view.sid;
+      const find = h('input', { class: 'input search', type: 'search', placeholder: '口コミの中を探す（例: 個室・駐車場）', 'aria-label': '口コミの中を検索', autocomplete: 'off' });
+      const dialog = h('dialog', { class: 'reviews-dialog', 'aria-labelledby': 'rvTitle' },
+        h('div', { class: 'rv-head' },
+          h('h2', { id: 'rvTitle', text: '口コミ一覧' }),
+          h('button', { class: 'icon-btn', type: 'button', 'aria-label': '閉じる', onclick: () => dialog.close() }, icon('close'))),
+        h('div', { class: 'rv-tools' }, picker, find, countEl),
+        body,
+        h('p', { class: 'rv-note small muted', text: '調査時に Google 検索で見つかった利用者の声の要約です。原文と最新の口コミは各出典・Googleマップでご確認ください。10 件に満たない施設は、出典を確認できた声だけを載せています。' }));
+
+      const showSpot = (sid) => {
+        dialog.close();
+        if (!cardOf.has(sid)) {
+          ui.filter = 'all'; ui.q = ''; inSearch.value = '';
+          drawFilters(); drawList();
+        }
+        focusSpot(sid, { pan: true, scroll: true });
+      };
+
+      const draw = () => {
+        const tokens = tokensOf(view.q);
+        const pool = view.sid === 'all' ? spots : spots.filter((s) => s.sid === view.sid);
+        let shown = 0;
+        const groups = [];
+        pool.forEach((s) => {
+          const all = s.reviews || [];
+          const items = all.map((r, i) => ({ ...r, n: i + 1 })).filter((r) => !tokens.length || hit(fold(r.text), tokens));
+          if (!items.length && (tokens.length || view.sid === 'all')) return;
+          shown += items.length;
+          groups.push(h('section', { class: 'rv-group' },
+            h('div', { class: 'rv-spot' },
+              h('span', { class: 'no', text: String(s.rank), 'aria-hidden': 'true' }),
+              h('div', { class: 'grow' },
+                h('b', { text: s.name }),
+                h('div', { class: 'small muted', text: [s.category, `口コミ ${all.length}件`, s.rating ? `評価 ${s.rating}` : ''].filter(Boolean).join(' ・ ') })),
+              h('button', { class: 'btn sm', type: 'button', onclick: () => showSpot(s.sid) }, 'カードを見る'),
+              ext(s.google_maps_url, 'Googleマップ', 'btn sm', 'out')),
+            items.length
+              ? h('ol', { class: 'rv-list' }, items.map((r) => h('li', { value: String(r.n) },
+                  h('p', { text: r.text }),
+                  r.source ? ext(r.source, `出典: ${hostOf(r.source) || 'ページを開く'}`, 'small') : h('span', { class: 'small muted', text: '出典なし' }))))
+              : h('p', { class: 'small muted', text: '出典を確認できた口コミは見つかりませんでした。最新の口コミは Googleマップでご覧ください。' })));
+        });
+        body.replaceChildren(...(groups.length ? groups : [h('div', { class: 'empty', style: 'margin:16px 0' },
+          h('strong', { text: tokens.length ? `「${view.q.trim()}」を含む口コミはありません` : 'このレポートには口コミがありません' }),
+          h('p', { text: tokens.length ? '言葉を変えるか、施設の選択を「すべて」に戻してください。' : '調査時に出典つきの口コミが見つかりませんでした。' }))]));
+        countEl.textContent = tokens.length || view.sid !== 'all' ? `${shown}件を表示` : `${shown}件`;
+        body.scrollTop = 0;
+      };
+
+      picker.addEventListener('change', () => { view.sid = picker.value; draw(); });
+      find.addEventListener('input', () => { view.q = find.value; draw(); });
+      dialog.addEventListener('close', () => dialog.remove());
+      dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
+      draw();
+      document.body.append(dialog);
+      dialog.showModal();
     }
 
     function visibleSpots() {
@@ -1077,7 +1152,7 @@
         canEdit ? h('a', { class: 'back', href: '/history', 'data-link': true }, icon('back'), '履歴') : h('span', { class: 'small muted', text: '共有されたレポート（閲覧のみ）' }),
         h('h1', { class: 'title report-title' }, meta.area, h('span', { class: 'x', text: '×' }), meta.theme),
         facts,
-        h('div', { class: 'report-actions' }, canEdit ? pinBtn : null, canEdit ? shareBtn : null, textBtn, canEdit ? redoBtn : null, canEdit ? deleteBtn : null)),
+        h('div', { class: 'report-actions' }, reviewTotal ? h('button', { class: 'btn sm', type: 'button', title: '全施設の口コミを出典つきでまとめて読みます', onclick: () => openReviews() }, icon('quote'), `口コミ一覧（${reviewTotal}件）`) : null, canEdit ? pinBtn : null, canEdit ? shareBtn : null, textBtn, canEdit ? redoBtn : null, canEdit ? deleteBtn : null)),
       overview,
       h('div', { class: 'report-layout' }, mappable.length ? mapWrap : null, listColumn),
       rest));

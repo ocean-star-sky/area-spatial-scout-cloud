@@ -61,12 +61,17 @@ AREA_MATCH_RADIUS_KM = float(os.environ.get("AREA_MATCH_RADIUS_KM", "3.0"))
 ADDRESS_BACKFILL_ENABLED = os.environ.get("ADDRESS_BACKFILL", "1") != "0"
 ADDRESS_BACKFILL_MAX = int(os.environ.get("ADDRESS_BACKFILL_MAX", "20"))
 
-# クチコミの目標件数。レポートの表示枠 (report_engine の mobile 版が reviews[:8]) に合わせる。
+# クチコミの目標件数 (1 施設あたり)。アプリの「口コミ一覧」とレポートはこの件数まで載せる。
 # 1回目の一括調査でここまで求めると JSON が maxOutputTokens で途切れてスポットごと落ちるため、
 # 本調査とは別リクエストで集める (住所の backfill と同じ形)。
-REVIEWS_TARGET = int(os.environ.get("REVIEWS_TARGET", "8"))
+REVIEWS_TARGET = int(os.environ.get("REVIEWS_TARGET", "10"))
 REVIEW_BACKFILL_ENABLED = os.environ.get("REVIEW_BACKFILL", "1") != "0"
 REVIEW_BACKFILL_MAX = int(os.environ.get("REVIEW_BACKFILL_MAX", "20"))
+# 1 リクエストで聞く施設数。実測 (12/9 10件を1回で依頼) では 1 施設あたり平均 2.5 件しか
+# 返らず、10 施設 × 10 件 (≈1.5 万トークン) は maxOutputTokens=8192 にも収まらない。
+# 3 施設ずつ (≈4,500 トークン) に分け、並列で聞く。
+REVIEW_BACKFILL_BATCH = max(1, int(os.environ.get("REVIEW_BACKFILL_BATCH", "3")))
+REVIEW_BACKFILL_WORKERS = max(1, int(os.environ.get("REVIEW_BACKFILL_WORKERS", "4")))
 
 # 公式サイトから OGP 画像を拾うときの制限。HTML は先頭だけ読めば meta に届く。
 OG_FETCH_TIMEOUT = 5.0
@@ -586,6 +591,27 @@ def build_review_backfill_prompt(names: list[str], area: str, theme: str, target
 {{"results": [{{"name": "施設名", "reviews": [{{"text": "クチコミの要約", "source_url": "https://…"}}]}}]}}"""
 
 
+def _ask_reviews(batch: list[dict], area: str, theme: str, api_key: str, models: tuple) -> list:
+    """1 バッチ分の施設についてクチコミを問い合わせ、results 配列を返す。失敗時は []。"""
+    prompt = build_review_backfill_prompt([s["name"] for s in batch], area, theme, REVIEWS_TARGET)
+    for model in models:
+        try:
+            text, _sources, _queries = _extract_text_and_sources(call_gemini(model, prompt, api_key))
+        except Exception as e:
+            print(f"[Review Backfill] {model} で失敗: {type(e).__name__}")
+            continue
+        if not text:
+            continue
+        try:
+            rows = extract_json_from_text(text).get("results", [])
+        except Exception as e:
+            print(f"[Review Backfill] 応答を解析できません: {e}")
+            continue
+        return rows if isinstance(rows, list) else []
+    print(f"[Review Backfill] {len(batch)}件分のクチコミを取得できませんでした (既存のまま扱います)")
+    return []
+
+
 def backfill_reviews(
     spots: list[dict],
     area: str,
@@ -593,7 +619,7 @@ def backfill_reviews(
     api_key: str,
     models: tuple = DEFAULT_MODELS,
 ) -> int:
-    """クチコミが目標件数に届かないスポットについて、追加の1リクエストで補完する。
+    """クチコミが目標件数に届かないスポットについて、少数ずつの追加リクエストで補完する。
 
     1回目の一括調査でクチコミまで求めると maxOutputTokens で JSON が途切れ、
     切り詰め修復でスポットごと落ちる。そのため住所と同じく対象を絞って聞き直す。
@@ -610,39 +636,28 @@ def backfill_reviews(
         return 0
     targets = targets[:REVIEW_BACKFILL_MAX]
 
-    prompt = build_review_backfill_prompt([s["name"] for s in targets], area, theme, REVIEWS_TARGET)
-    text = ""
-    for model in models:
-        try:
-            text, _sources, _queries = _extract_text_and_sources(call_gemini(model, prompt, api_key))
-        except Exception as e:
-            print(f"[Review Backfill] {model} で失敗: {type(e).__name__}")
-            continue
-        if text:
-            break
-    if not text:
-        print("[Review Backfill] クチコミの追加取得ができませんでした (既存のまま扱います)")
-        return 0
+    batches = [targets[i:i + REVIEW_BACKFILL_BATCH] for i in range(0, len(targets), REVIEW_BACKFILL_BATCH)]
+    workers = min(REVIEW_BACKFILL_WORKERS, len(batches))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            answers = list(pool.map(lambda b: _ask_reviews(b, area, theme, api_key, models), batches))
+    else:
+        answers = [_ask_reviews(b, area, theme, api_key, models) for b in batches]
 
-    try:
-        rows = extract_json_from_text(text).get("results", [])
-    except Exception as e:
-        print(f"[Review Backfill] 応答を解析できません: {e}")
-        return 0
-
-    by_name = {_normalize_name(s["name"]): s for s in targets}
     added = 0
     filled_spots = 0
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        spot = by_name.get(_normalize_name(row.get("name")))
-        if not spot:
-            continue
-        got = merge_reviews(spot, row.get("reviews"))
-        added += got
-        if got:
-            filled_spots += 1
+    for batch, rows in zip(batches, answers, strict=True):
+        by_name = {_normalize_name(s["name"]): s for s in batch}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            spot = by_name.get(_normalize_name(row.get("name")))
+            if not spot:
+                continue
+            got = merge_reviews(spot, row.get("reviews"))
+            added += got
+            if got:
+                filled_spots += 1
 
     print(f"[Review Backfill] {len(targets)}件中 {filled_spots}件にクチコミを合計 {added}件追加しました")
     return added

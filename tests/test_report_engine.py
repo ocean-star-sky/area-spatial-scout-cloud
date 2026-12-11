@@ -131,6 +131,20 @@ def test_review_heading_matches_actual_count(tmp_path):
     assert "8件" not in text
 
 
+def test_all_ten_reviews_reach_both_word_reports(tmp_path):
+    """口コミは 1 施設 10 件まで集める。スマホ版で 8 件に切り詰めないこと"""
+    data = copy.deepcopy(SAMPLE_DATA)
+    data["spots"][0]["reviews"] = [f"口コミ{i:02d}の要約" for i in range(1, 11)]
+    data["spots"][0]["review_sources"] = [f"https://example.com/r/{i}" for i in range(1, 11)]
+    pack = generate_full_report_pack(data, tmp_path)
+    for path in (pack["docx_path"], pack["mobile_docx_path"]):
+        doc = Document(str(path))
+        blob = "\n".join(p.text for p in doc.paragraphs)
+        blob += "\n".join(c.text for t in doc.tables for r in t.rows for c in r.cells)
+        assert "口コミ10の要約" in blob, f"{path.name} に 10 件目が出ていない"
+        assert "（10件）" in blob
+
+
 def test_csv_has_header_and_one_row_per_spot(tmp_path):
     pack = generate_full_report_pack(copy.deepcopy(SAMPLE_DATA), tmp_path)
     lines = pack["csv_path"].read_text(encoding="utf-8-sig").strip().splitlines()

@@ -1031,7 +1031,7 @@ def create_docx_report_mobile(data: dict, output_path: Path, map_image_path: Pat
         r_rh = p_rev_h.add_run(f"▼ 調査で確認できた利用者の声（{len(reviews)}件）")
         format_run(r_rh, font_name=FONT_JP_TITLE, size_pt=13.0, bold=True, color_hex=COLOR_PRIMARY_HEX)
 
-        for r_idx, rev in enumerate(reviews[:8]):
+        for r_idx, rev in enumerate(reviews):
             p_rev = doc.add_paragraph()
             p_rev.paragraph_format.space_before = Pt(1)
             p_rev.paragraph_format.space_after = Pt(2)
