@@ -1208,7 +1208,7 @@ def run_autonomous_research(
     ungrounded: tuple[dict, list, list] | None = None
 
     # 不良応答は間欠的 (同じ条件の再実行では正常な JSON が返った) なので、パースに
-    # 失敗したモデルは 1 巡したあとに 1 度だけ再試行する。無料枠を食い潰さないよう
+    # 失敗したモデルと空の応答を返したモデルは 1 巡したあとに 1 度だけ再試行する。無料枠を食い潰さないよう
     # 再試行は全体で PARSE_RETRY_BUDGET 回まで。
     queue = list(models)
     retry_budget = PARSE_RETRY_BUDGET
@@ -1235,6 +1235,13 @@ def run_autonomous_research(
             detail = describe_empty_response(res_json)
             reasons.append(f"{model}: 応答テキストが空 ({detail})")
             print(f"[Warning] モデル '{model}' の応答テキストが空です ({detail})")
+            # 実測 (12/11): finishReason=STOP のまま本文の部品が 0 個。同じ日の別の回では
+            # 同じモデルが検索付きで正常に答えており、間欠的な不調とみて 1 度だけ再試行する
+            if retry_budget > 0 and model not in retried:
+                retried.add(model)
+                retry_budget -= 1
+                queue.append(model)
+                print(f"[Research Engine] '{model}' は空の応答だったため後で再試行します")
             continue
 
         try:

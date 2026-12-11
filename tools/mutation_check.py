@@ -296,6 +296,13 @@ MUTATIONS = [
         "tests/test_source_check.py::test_search_result_source_is_rejected_without_opening_it",
     ),
     (
+        "空の応答を再試行しない",
+        "research_engine.py",
+        "                queue.append(model)\n                print(f\"[Research Engine] '{model}' は空の応答だったため後で再試行します\")",
+        "                print(f\"[Research Engine] '{model}' は空の応答だったため後で再試行します\")",
+        "tests/test_empty_response_log.py::test_empty_response_is_retried_once_and_the_retry_is_used",
+    ),
+    (
         "出典ページを確かめない",
         "research_engine.py",
         "        sources_rejected = verify_review_sources(data[\"spots\"])",
@@ -424,8 +431,8 @@ MUTATIONS = [
     (
         "間欠的な不良応答の再試行を撤去",
         "research_engine.py",
-        "            if retry_budget > 0 and model not in retried:",
-        "            if False:",
+        "            if retry_budget > 0 and model not in retried:\n                retried.add(model)\n                retry_budget -= 1\n                queue.append(model)\n                print(f\"[Research Engine] '{model}' は間欠的な",
+        "            if False:\n                retried.add(model)\n                retry_budget -= 1\n                queue.append(model)\n                print(f\"[Research Engine] '{model}' は間欠的な",
         "tests/test_research_engine.py::test_a_model_that_returned_prose_is_retried_once",
     ),
     (

@@ -50,8 +50,54 @@ def test_research_reports_why_each_empty_response_was_rejected(monkeypatch, caps
 
     assert [r for r in err.value.reasons if "応答テキストが空" in r and "finishReason=MAX_TOKENS" in r]
     out = capsys.readouterr().out
-    assert out.count("応答テキストが空です (") == 2
+    # m1, m2, そして再試行の m1 (再試行は全体で 1 回だけ)
+    assert out.count("応答テキストが空です (") == 2 + research_engine.PARSE_RETRY_BUDGET
     assert "m1" in out and "m2" in out
+
+
+GOOD = {
+    "candidates": [{
+        "finishReason": "STOP",
+        "content": {"parts": [{"text": '```json {"spots": [{"name": "オアシスサウナ アスティル", "address": "東京都港区新橋"}]} ```'}]},
+        "groundingMetadata": {"webSearchQueries": ["新橋 サウナ"]},
+    }]
+}
+EMPTY = {"candidates": [{"finishReason": "STOP", "content": {}}], "usageMetadata": {"candidatesTokenCount": 63}}
+
+
+@pytest.fixture
+def quiet_pipeline(monkeypatch):
+    for flag in ("ADDRESS_BACKFILL_ENABLED", "REVIEW_BACKFILL_ENABLED", "REVIEW_SOURCE_CHECK_ENABLED"):
+        monkeypatch.setattr(research_engine, flag, False)
+    monkeypatch.setattr(research_engine, "PARSE_RETRY_BUDGET", 1)
+
+
+def test_empty_response_is_retried_once_and_the_retry_is_used(monkeypatch, quiet_pipeline, capsys):
+    """実測 (12/11): flash-lite は同じ日に空の応答と検索付きの正常な応答の両方を返した"""
+    answers = {"lite": [EMPTY, GOOD]}
+    calls = []
+
+    def _fake(model, *a, **k):
+        calls.append(model)
+        return answers[model].pop(0)
+
+    monkeypatch.setattr(research_engine, "call_gemini", _fake)
+
+    data = research_engine.run_autonomous_research(area="新橋", theme="サウナ", count=3, api_key="k", models=("lite",))
+
+    assert calls == ["lite", "lite"]
+    assert data["spots"][0]["name"] == "オアシスサウナ アスティル"
+    assert "空の応答だったため後で再試行します" in capsys.readouterr().out
+
+
+def test_empty_response_is_not_retried_more_than_once(monkeypatch, quiet_pipeline):
+    calls = []
+    monkeypatch.setattr(research_engine, "call_gemini", lambda model, *a, **k: calls.append(model) or EMPTY)
+
+    with pytest.raises(ResearchUnavailable):
+        research_engine.run_autonomous_research(area="新橋", theme="サウナ", count=3, api_key="k", models=("a", "b"))
+
+    assert calls == ["a", "b", "a"], "再試行は全体で 1 回まで (無料枠を食い潰さない)"
 
 
 def test_api_key_never_appears_in_the_description():
