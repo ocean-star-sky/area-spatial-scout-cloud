@@ -90,6 +90,7 @@ SOURCE_CHECK_MAX_BYTES = 768 * 1024
 SOURCE_CHECK_WORKERS = 8
 # 本文がこれより短い 2xx 応答は、自動アクセス向けの確認画面などとみなし「確認できない」扱いにする
 SOURCE_CHECK_MIN_TEXT = 200
+SOURCE_CHECK_LOG_LIMIT = 40
 
 # 公式サイトから OGP 画像を拾うときの制限。HTML は先頭だけ読めば meta に届く。
 OG_FETCH_TIMEOUT = 5.0
@@ -297,6 +298,17 @@ def _fetch_source_page(url: str) -> tuple[int, str, str]:
     return status, ctype or "text/html", text
 
 
+# 200 のまま「無い」と答えるページ (soft 404) の決まり文句。_name_fold 済みの形で持つ。
+_GONE_PHRASES = tuple(
+    _name_fold(p)
+    for p in (
+        "掲載終了しました", "掲載を終了しました", "ページが見つかりません", "ページは見つかりませんでした",
+        "お探しのページは", "ページは存在しません", "ページが存在しません", "記事は削除されました",
+        "page not found", "404 not found",
+    )
+)
+
+
 def judge_review_source(name: str, page: tuple[int, str, str] | None) -> tuple[bool, str]:
     """取得した出典ページから、その口コミを載せてよいかを決める。(載せるか, 理由)。
 
@@ -315,10 +327,14 @@ def judge_review_source(name: str, page: tuple[int, str, str] | None) -> tuple[b
     if "html" not in ctype:
         return True, "確認できない (HTML 以外)"
     folded = _name_fold(text)
-    if len(folded) < SOURCE_CHECK_MIN_TEXT:
-        return True, "確認できない (本文が読めない)"
     if any(key in folded for key in _name_keys(name)):
         return True, "施設名を確認"
+    # 実測 (12/11 楽天トラベル): 200 のまま「指定されたページは掲載終了しました。」だけを返す。
+    # 本文が短いので確認画面と区別できず、そのまま載っていた。
+    if any(phrase in folded for phrase in _GONE_PHRASES):
+        return False, "存在しないページ (掲載終了など)"
+    if len(folded) < SOURCE_CHECK_MIN_TEXT:
+        return True, "確認できない (本文が読めない)"
     return False, "施設名がページにない (別の施設の可能性)"
 
 
@@ -340,6 +356,7 @@ def verify_review_sources(spots: list[dict]) -> int:
 
     removed = 0
     reasons: dict[str, int] = {}
+    dropped: list[str] = []
     for spot in spots:
         normalize_spot_reviews(spot)
         kept_texts, kept_sources = [], []
@@ -351,10 +368,16 @@ def verify_review_sources(spots: list[dict]) -> int:
                 kept_sources.append(url)
             else:
                 removed += 1
+                dropped.append(f"{spot.get('name', '')[:20]} | {why} | {str(url)[:120]}")
         spot["reviews"] = kept_texts
         spot["review_sources"] = kept_sources
     summary = " / ".join(f"{k} {v}件" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]))
     print(f"[Source Check] 出典ページ {len(urls)}件を確認し、口コミ {removed}件を外しました ({summary})")
+    # 外した出典は後から人が開いて確かめられるように残す (公開ページの URL だけで、本文は残さない)
+    for line in dropped[:SOURCE_CHECK_LOG_LIMIT]:
+        print(f"[Source Check] 外した出典: {line}")
+    if len(dropped) > SOURCE_CHECK_LOG_LIMIT:
+        print(f"[Source Check] ほか {len(dropped) - SOURCE_CHECK_LOG_LIMIT}件")
     return removed
 
 

@@ -181,3 +181,32 @@ def test_japanese_legacy_charsets_are_decoded(monkeypatch, charset):
     status, ctype, text = research_engine._fetch_source_page("https://www.jalan.example/yad/kuchikomi/")
     assert status == 200
     assert "レンブラントキャビン＆スパ新橋のクチコミ①" in text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "楽天トラベル : 指定されたページは掲載終了しました。 楽天トラベルのトップページへ © Rakuten Group, Inc.",
+        "お探しのページは見つかりませんでした。トップへ戻る",
+        "404 Not Found",
+    ],
+)
+def test_short_soft_404_page_is_rejected(body):
+    """実測 (12/11): 楽天トラベルは 200 のまま掲載終了ページを返す。本文が短くても確認画面ではない。"""
+    ok, why = judge_review_source("レンブラントキャビン＆スパ新橋", (200, "text/html", body))
+    assert not ok and "存在しない" in why
+
+
+def test_short_page_without_gone_phrase_is_still_unverifiable():
+    assert judge_review_source("X施設", (200, "text/html", "Just a moment...")) == (True, "確認できない (本文が読めない)")
+
+
+def test_dropped_sources_are_logged_with_their_url(pages, capsys):
+    pages["table"] = {"https://other.example/hotel": page("ニャー助のホテルん")}
+    spot = {"name": "オアシスサウナ アスティル", "reviews": ["別施設"], "review_sources": ["https://other.example/hotel"]}
+
+    verify_review_sources([spot])
+
+    out = capsys.readouterr().out
+    assert "外した出典: オアシスサウナ アスティル | 施設名がページにない" in out
+    assert "https://other.example/hotel" in out

@@ -268,6 +268,20 @@ MUTATIONS = [
         "tests/test_empty_response_log.py",
     ),
     (
+        "掲載終了ページ (soft 404) の出典を残す",
+        "research_engine.py",
+        "    if any(phrase in folded for phrase in _GONE_PHRASES):\n        return False,",
+        "    if False:\n        return False,",
+        "tests/test_source_check.py",
+    ),
+    (
+        "外した出典の URL をログに残さない",
+        "research_engine.py",
+        "        print(f\"[Source Check] 外した出典: {line}\")\n",
+        "        pass\n",
+        "tests/test_source_check.py",
+    ),
+    (
         "出典ページを確かめない",
         "research_engine.py",
         "        sources_rejected = verify_review_sources(data[\"spots\"])",
