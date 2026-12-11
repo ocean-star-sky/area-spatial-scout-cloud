@@ -59,7 +59,11 @@ def _demo_spot(i: int, theme: str) -> dict:
         "pricing": "昼: 8,000円〜 ｜ 夜: 22,000円〜" if i % 5 != 4 else "",
         "popular_times": {"peak_time": "19:00〜21:00", "quiet_time": "17:30〜18:30"} if i % 2 == 0 else {},
         "reviews": [f"デモのクチコミ要約 {n + 1}。{DEMO_VOICES[(i + n) % len(DEMO_VOICES)]}" for n in range(DEMO_REVIEW_COUNTS[i % len(DEMO_REVIEW_COUNTS)])],
-        "review_sources": [f"https://example.com/reviews/{i}/{n}" for n in range(DEMO_REVIEW_COUNTS[i % len(DEMO_REVIEW_COUNTS)])],
+        # 2 件の施設は「以前の調査で出典なしに記録された文章」の見え方を確かめる用
+        "review_sources": [
+            "" if DEMO_REVIEW_COUNTS[i % len(DEMO_REVIEW_COUNTS)] == 2 else f"https://example.com/reviews/{i}/{n}"
+            for n in range(DEMO_REVIEW_COUNTS[i % len(DEMO_REVIEW_COUNTS)])
+        ],
         "photo_urls": [],
     }
 

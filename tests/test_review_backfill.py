@@ -276,3 +276,24 @@ def test_one_failed_batch_does_not_drop_the_others(monkeypatch):
     assert backfill_reviews(spots, "新橋", "サウナ", "key") == 1
     assert spots[0]["reviews"] == []
     assert spots[1]["reviews"] == ["動く店の声"]
+
+
+def test_backfill_prompt_excludes_the_shops_own_copy():
+    prompt = build_review_backfill_prompt(["91° SAUNA"], "新橋", "サウナ", 10)
+
+    assert "紹介文" in prompt
+
+
+@pytest.mark.parametrize(
+    "source,kept",
+    [("https://a.example/1", True), ("http://a.example/1", True), ("", False), ("  ", False),
+     ("javascript:alert(1)", False), ("tabelog.com/x", False), (None, False)],
+)
+def test_drop_unsourced_reviews(source, kept):
+    spot = {"reviews": [{"text": "声", "source_url": source}] if source is not None else ["声"]}
+
+    dropped = research_engine.drop_unsourced_reviews(spot)
+
+    assert dropped == (0 if kept else 1)
+    assert spot["reviews"] == (["声"] if kept else [])
+    assert len(spot["reviews"]) == len(spot["review_sources"])

@@ -338,8 +338,9 @@ Google 検索を必ず使い、エリア「{area}」における「{theme}」の
 【厳守事項】
 1. 検索で実在が確認できた施設のみを挙げること。推測で店名・住所・料金を創作しないこと。
 2. 確認できなかった項目は、値を空文字 "" にすること。埋め合わせの作り話をしないこと。
-3. クチコミ (reviews) には、検索結果に実際に存在した利用者の声の要約のみを入れること。
-   実在のクチコミが見つからない場合は空配列 [] にすること。
+3. クチコミ (reviews) には、検索結果に実際に存在した利用者の声の要約のみを、1施設あたり最大2件入れること。
+   各要素は {{"text": 要約, "source_url": その声を確認できたページのURL}} とし、URLを示せない声は入れないこと。
+   店・運営者自身の紹介文や広告文は利用者の声ではないので入れないこと。見つからない場合は空配列 [] にすること。
 4. テーマが「個室」「接待」を含む場合は、個室の有無を検索で確認できた施設を優先すること。
 5. 住所は地図生成に使うため、検索で確認できた施設は必ず正式表記 (東京都…丁目…番…) で
    記載すること。ただし確認できない場合に住所を創作してはならない (空文字のままにする)。
@@ -371,7 +372,7 @@ Google 検索を必ず使い、エリア「{area}」における「{theme}」の
       "key_topics": ["特徴1", "特徴2", "特徴3", "特徴4"],
       "pricing": "昼: … ｜ 夜: …",
       "popular_times": {{"peak_time": "", "quiet_time": ""}},
-      "reviews": ["実在するクチコミの要約1", "要約2"],
+      "reviews": [{{"text": "実在する利用者のクチコミの要約", "source_url": "https://…"}}],
       "photo_urls": ["公式サイト等にある画像の直リンクURL (無ければ空配列)"]
     }}
   ]
@@ -543,6 +544,25 @@ def normalize_spot_reviews(spot: dict) -> None:
     spot["review_sources"] = sources
 
 
+def has_review_source(url) -> bool:
+    return isinstance(url, str) and url.strip().lower().startswith(("http://", "https://"))
+
+
+def drop_unsourced_reviews(spot: dict) -> int:
+    """出典 URL の無いクチコミを外し、外した件数を返す。
+
+    実測 (12/9 高田馬場×隠れ家イタリアン): 1 回目の応答の声 25 件中 10 件に出典が無く、
+    「〜を承っております」のような店の紹介文が利用者の声として混ざっていた。
+    出典を示せない声は実在の裏取りができないため、掲載しない。
+    """
+    normalize_spot_reviews(spot)
+    kept = [(t, u) for t, u in zip(spot["reviews"], spot["review_sources"], strict=True) if has_review_source(u)]
+    dropped = len(spot["reviews"]) - len(kept)
+    spot["reviews"] = [t for t, _ in kept]
+    spot["review_sources"] = [u.strip() for _, u in kept]
+    return dropped
+
+
 def merge_reviews(spot: dict, incoming) -> int:
     """出典付きのクチコミを既存へ追記する。既存は消さず、重複と出典無しは採らない。"""
     if not isinstance(incoming, list):
@@ -585,6 +605,7 @@ def build_review_backfill_prompt(names: list[str], area: str, theme: str, target
 - 1施設あたり最大{target}件。1件は60〜120字程度の要約にすること。
 - text ごとに、その声を確認できたページの URL を source_url に必ず入れること。
   URL を示せない声は挙げないこと。
+- 施設の運営者自身による紹介文や広告文 (「〜を承っております」など) は利用者の声ではないので入れないこと。
 - 入力した施設名を name にそのまま使い、勝手に別施設へ置き換えないこと。
 - 出力は ```json ... ``` の中に次の形のJSONのみ。前置き・解説は不要。
 
@@ -962,7 +983,11 @@ def run_autonomous_research(
     for s in data["spots"]:
         normalize_spot_reviews(s)
 
+    unsourced_dropped = 0
     if grounded:
+        unsourced_dropped = sum(drop_unsourced_reviews(s) for s in data["spots"])
+        if unsourced_dropped:
+            print(f"[Research Engine] 出典の無いクチコミ {unsourced_dropped}件を掲載対象から外しました")
         _notify(progress, "reviews", f"{len(data['spots'])} 件の利用者の声を出典つきで集めています")
         reviews_added = backfill_reviews(data["spots"], area, theme, key, models)
     else:
@@ -987,6 +1012,7 @@ def run_autonomous_research(
     meta["address_backfill_attempted"] = backfilled
     meta["grounding_status"] = "grounded" if grounded else "ungrounded"
     meta["reviews_backfilled_count"] = reviews_added
+    meta["reviews_unsourced_dropped"] = unsourced_dropped
     meta["reviews_total"] = sum(len(s.get("reviews") or []) for s in data["spots"])
     meta["area_verified_count"] = sum(1 for s in data["spots"] if s.get("area_match") in ("address", "proximity"))
     meta["area_unverified_count"] = sum(1 for s in data["spots"] if s.get("area_match") == "unverified")
