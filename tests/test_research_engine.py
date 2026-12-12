@@ -254,46 +254,43 @@ def test_all_models_ungrounded_is_marked_and_reviews_are_dropped(monkeypatch):
 
 # --------------------------------------------------------------------------- OGP 画像
 def test_og_image_is_used_when_the_response_has_no_photo_urls(tmp_path, monkeypatch):
-    """実測で photo_urls は空で返る。公式サイトの og:image を写真候補にする。"""
-    monkeypatch.setattr(research_engine, "fetch_og_image_url", lambda url: "https://shop.example/hero.jpg")
+    """実測で photo_urls は空で返る。公式サイトの画像を写真候補にする。"""
+    monkeypatch.setattr(
+        research_engine,
+        "page_image_urls",
+        lambda url, inline=False: ["https://shop.example/hero.jpg"] if url == "https://shop.example/" else [],
+    )
     monkeypatch.setattr(
         research_engine,
         "download_and_crop_image",
-        lambda url, path, **k: path.write_bytes(b"x") or True,
+        lambda url, path, **k: path.write_bytes(url.encode()) or True,
     )
     data = {"spots": [{"id": "spot_1", "name": "テスト店", "url": "https://shop.example/", "photo_urls": []}]}
 
     assert research_engine.attach_photos(data, tmp_path) == 1
     photo = data["spots"][0]["photos"][0]
-    assert photo["photo_source"] == "ogp"
+    assert photo["photo_source"] == "official"
+    assert photo["page_url"] == "https://shop.example/"
     assert "shop.example" in photo["caption"]
 
 
-def test_og_image_is_not_fetched_when_the_response_gave_photo_urls(tmp_path, monkeypatch):
-    """調査応答が画像URLを返したときは、公式サイトを叩かない (余計な外部アクセスをしない)"""
+def test_pages_are_not_opened_when_the_response_gave_enough_photo_urls(tmp_path, monkeypatch):
+    """調査応答が十分な数の画像URLを返したときは、外部ページを開かない (余計な外部アクセスをしない)"""
 
-    def _must_not_be_called(url):
-        raise AssertionError("photo_urls があるのに OGP 取得が呼ばれた")
+    def _must_not_be_called(url, inline=False):
+        raise AssertionError("photo_urls が足りているのにページを開いた")
 
-    monkeypatch.setattr(research_engine, "fetch_og_image_url", _must_not_be_called)
+    monkeypatch.setattr(research_engine, "page_image_urls", _must_not_be_called)
     monkeypatch.setattr(
         research_engine,
         "download_and_crop_image",
-        lambda url, path, **k: path.write_bytes(b"x") or True,
+        lambda url, path, **k: path.write_bytes(url.encode()) or True,
     )
-    data = {
-        "spots": [
-            {
-                "id": "spot_1",
-                "name": "テスト店",
-                "url": "https://shop.example/",
-                "photo_urls": ["https://cdn.example/a.jpg"],
-            }
-        ]
-    }
+    urls = [f"https://cdn.example/{i}.jpg" for i in range(research_engine.PHOTOS_PER_SPOT)]
+    data = {"spots": [{"id": "spot_1", "name": "テスト店", "url": "https://shop.example/", "photo_urls": urls}]}
 
-    assert research_engine.attach_photos(data, tmp_path) == 1
-    assert data["spots"][0]["photos"][0]["photo_source"] == "llm"
+    assert research_engine.attach_photos(data, tmp_path) == research_engine.PHOTOS_PER_SPOT
+    assert {p["photo_source"] for p in data["spots"][0]["photos"]} == {"llm"}
 
 
 @pytest.mark.parametrize(

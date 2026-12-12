@@ -68,6 +68,33 @@ def _demo_spot(i: int, theme: str) -> dict:
     }
 
 
+# 写真の見え方を確かめるため、3 枚・1 枚・なし・2 枚 (公式サイトと口コミの出典ページ) を混ぜる
+DEMO_PHOTO_COUNTS = (3, 1, 0, 2)
+
+
+def _demo_photos(i: int, output_dir) -> list[dict]:
+    from PIL import Image, ImageDraw
+
+    photos = []
+    for n in range(DEMO_PHOTO_COUNTS[i % len(DEMO_PHOTO_COUNTS)]):
+        origin = "official" if n == 0 and i % 2 == 0 else "review_source"
+        page = "https://example.com/" if origin == "official" else f"https://example.com/reviews/{i}/{n}"
+        path = Path(output_dir) / f"spot_{i + 1}_photo_{n + 1}.jpg"
+        img = Image.new("RGB", (1200, 800), ((40 + i * 23) % 256, (90 + n * 60) % 256, 150))
+        ImageDraw.Draw(img).text((40, 40), f"DEMO PHOTO {i + 1}-{n + 1}", fill=(255, 255, 255))
+        img.save(path, "JPEG")
+        photos.append(
+            {
+                "path": str(path),
+                "caption": "デモ（出典: example.com）",
+                "source_url": f"https://example.com/img/{i}_{n}.jpg",
+                "page_url": page,
+                "photo_source": origin,
+            }
+        )
+    return photos
+
+
 def fake_research(area, theme, count=10, output_dir=None, progress=None, **_kwargs):
     def step(stage, detail):
         if progress:
@@ -89,6 +116,9 @@ def fake_research(area, theme, count=10, output_dir=None, progress=None, **_kwar
             s["distance_km"] = 0.8
     step("reviews", f"{len(spots)} 件の利用者の声を出典つきで集めています")
     step("photos", "公式サイトなどの写真を取得しています")
+    if output_dir:
+        for i, s in enumerate(spots):
+            s["photos"] = _demo_photos(i, output_dir)
     return copy.deepcopy(
         {
             "meta": {

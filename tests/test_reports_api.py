@@ -233,6 +233,41 @@ def test_photo_download_only_accepts_generated_names(client, app_module, stub_re
     assert client.get(f"/api/download/{job_id}/photo", params={"name": "spot1_photo_1.jpg"}).status_code == 403
 
 
+def test_photos_carry_their_source_page_and_origin(client, app_module, stub_research):
+    """写真ごとに掲載ページと由来を返し、画面で開いて確かめられるようにする"""
+    import json
+
+    result = _run(client)
+    job_id = result["job_id"]
+    job_dir = app_module.OUTPUTS_DIR / job_id
+    data = json.loads((job_dir / "data.json").read_text(encoding="utf-8"))
+    data["spots"][0]["photos"] = [
+        {
+            "path": "s1_photo_1.jpg",
+            "caption": "テスト（出典: shop.example）",
+            "source_url": "https://shop.example/img/room.jpg",
+            "page_url": "https://shop.example/",
+            "photo_source": "official",
+        },
+        {"path": "s1_photo_2.jpg", "caption": "旧形式", "source_url": "https://shop.example/og.jpg", "photo_source": "ogp"},
+        {
+            "path": "s1_photo_3.jpg",
+            "caption": "口コミの出典",
+            "source_url": "javascript:alert(1)",
+            "page_url": "javascript:alert(1)",
+            "photo_source": "review_source",
+        },
+    ]
+    (job_dir / "data.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    photos = client.get(f"/api/reports/{job_id}", headers=AUTH).json()["spots"][0]["photos"]
+    assert [p["origin"] for p in photos] == ["official", "official", "review_source"]
+    assert photos[0]["page_url"] == "https://shop.example/"
+    assert photos[0]["image_url"] == "https://shop.example/img/room.jpg"
+    assert photos[1]["page_url"] == ""
+    assert photos[2]["page_url"] == "" and photos[2]["image_url"] == "", "http(s) 以外のリンクを返さない"
+
+
 def test_csv_has_map_columns(client, stub_research):
     header = client.get(_run(client)["csv_url"]).content.decode("utf-8-sig").splitlines()[0]
     for column in ("最寄駅", "営業時間", "緯度", "経度", "GoogleマップURL"):

@@ -118,6 +118,8 @@ JOB_ID_RE = store.JOB_ID_RE
 
 # 写真ファイル名の正規形 (research_engine.attach_photos が付ける名前だけを配信する)
 PHOTO_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,60}_photo_[0-9]{1,2}\.jpg$")
+# 写真の由来 (research_engine の photo_source) を画面向けの区分に直す
+PHOTO_ORIGINS = {"official": "official", "ogp": "official", "review_source": "review_source", "llm": "search"}
 
 MAX_TRACKED_JOBS = 100
 JOBS: "OrderedDict[str, dict]" = OrderedDict()
@@ -770,10 +772,18 @@ def _public_spot(job_id: str, token: str, rank: int, spot: dict) -> dict:
     for photo in spot.get("photos") or []:
         name = Path(str(photo.get("path", ""))).name if isinstance(photo, dict) else ""
         if PHOTO_NAME_RE.match(name):
+            # 掲載ページと画像の元 URL を出し、利用者が開いて確かめられるようにする (http(s) だけ)
+            page = str(photo.get("page_url") or "")
+            image = str(photo.get("source_url") or "")
+            origin = str(photo.get("photo_source") or "")
             photos.append(
                 {
                     "url": f"/api/download/{job_id}/photo?name={quote(name)}&t={token}",
                     "caption": str(photo.get("caption") or ""),
+                    "page_url": page if page.startswith(("http://", "https://")) else "",
+                    "image_url": image if image.startswith(("http://", "https://")) else "",
+                    # 旧形式の "ogp" は公式サイトの代表画像
+                    "origin": PHOTO_ORIGINS.get(origin, "other"),
                 }
             )
     out["photos"] = photos
