@@ -32,6 +32,17 @@ _ADDRESSES = [
 ]
 
 
+
+# 口コミ一覧の見え方を確かめるため、10 件ある施設・少ない施設・無い施設を混ぜる
+DEMO_REVIEW_COUNTS = (10, 7, 2, 0, 10)
+DEMO_VOICES = (
+    "静かな個室で落ち着いて話ができた、という趣旨の声。",
+    "駐車場が近く車で行きやすい、という声。",
+    "週末の昼は混むが平日夜は空いている、という声。",
+    "店員の説明が丁寧で初めてでも安心できた、という声。",
+    "価格は高めだが満足度は高い、という声。",
+)
+
 def _demo_spot(i: int, theme: str) -> dict:
     address = _ADDRESSES[i % len(_ADDRESSES)]
     return {
@@ -47,8 +58,12 @@ def _demo_spot(i: int, theme: str) -> dict:
         "key_topics": ["個室あり", "カウンター", "接待向き", "駅近"][: 2 + i % 3],
         "pricing": "昼: 8,000円〜 ｜ 夜: 22,000円〜" if i % 5 != 4 else "",
         "popular_times": {"peak_time": "19:00〜21:00", "quiet_time": "17:30〜18:30"} if i % 2 == 0 else {},
-        "reviews": [f"デモのクチコミ要約 {n + 1}。静かな個室で落ち着いて話ができた、という趣旨の声。" for n in range(i % 4)],
-        "review_sources": ["https://example.com/reviews" for _ in range(i % 4)],
+        "reviews": [f"デモのクチコミ要約 {n + 1}。{DEMO_VOICES[(i + n) % len(DEMO_VOICES)]}" for n in range(DEMO_REVIEW_COUNTS[i % len(DEMO_REVIEW_COUNTS)])],
+        # 2 件の施設は「以前の調査で出典なしに記録された文章」の見え方を確かめる用
+        "review_sources": [
+            "" if DEMO_REVIEW_COUNTS[i % len(DEMO_REVIEW_COUNTS)] == 2 else f"https://example.com/reviews/{i}/{n}"
+            for n in range(DEMO_REVIEW_COUNTS[i % len(DEMO_REVIEW_COUNTS)])
+        ],
         "photo_urls": [],
     }
 

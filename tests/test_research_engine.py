@@ -26,6 +26,7 @@ def _no_address_backfill(monkeypatch):
     """
     monkeypatch.setattr(research_engine, "ADDRESS_BACKFILL_ENABLED", False)
     monkeypatch.setattr(research_engine, "REVIEW_BACKFILL_ENABLED", False)
+    monkeypatch.setattr(research_engine, "REVIEW_SOURCE_CHECK_ENABLED", False)
 
 
 class _FakeResponse(io.BytesIO):
@@ -465,3 +466,37 @@ def test_prompt_forbids_a_prose_preamble():
 
     assert "前置き" in prompt
     assert "```json で始める" in prompt
+
+
+# --------------------------------------------------------------------------- 口コミの出典
+def test_grounded_reviews_without_a_source_are_not_kept(monkeypatch):
+    """実測 12/9: 1 回目の応答の声 25 件中 10 件に出典が無く、店の紹介文が混ざっていた。
+    検索済みの回でも、出典 URL を示せない声は載せない。"""
+    body = json.dumps({"spots": [{"name": "検索済み鮨", "reviews": [
+        "出典の無い声",
+        {"text": "6名様からの個室を承っております", "source_url": ""},
+        {"text": "大将の説明が丁寧", "source_url": "https://tabelog.example/r/1"},
+        {"text": "ネタが新鮮", "source_url": "javascript:alert(1)"},
+    ]}]}, ensure_ascii=False)
+    monkeypatch.setattr(
+        research_engine.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: _FakeResponse(_gemini_body("```json " + body + " ```", [], ["銀座 鮨"])),
+    )
+    data = research_engine.run_autonomous_research(area="銀座", theme="鮨", count=3, api_key="k")
+
+    spot = data["spots"][0]
+    assert spot["reviews"] == ["大将の説明が丁寧"]
+    assert spot["review_sources"] == ["https://tabelog.example/r/1"]
+    assert data["meta"]["reviews_unsourced_dropped"] == 3
+    assert data["meta"]["reviews_total"] == 1
+
+
+def test_main_prompt_asks_for_a_source_with_each_review():
+    prompt = research_engine.build_prompt("銀座", "鮨", 10)
+
+    assert '"source_url"' in prompt
+    assert "URLを示せない声は入れない" in prompt
+    assert "紹介文" in prompt
+    # 出力上限に収まるよう、1 回目は少数だけ求める (残りは追加取得で集める)
+    assert "最大2件" in prompt

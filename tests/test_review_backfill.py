@@ -220,3 +220,80 @@ def test_non_list_reviews_become_empty():
 
     assert spot["reviews"] == []
     assert spot["review_sources"] == []
+
+
+def test_default_target_is_ten_per_spot():
+    """アプリの「口コミ一覧」は 1 施設 10 件を目標に見せる"""
+    import os
+    if os.environ.get("REVIEWS_TARGET") is None:
+        assert research_engine.REVIEWS_TARGET == 10
+    prompt = build_review_backfill_prompt(["店"], "新橋", "サウナ", research_engine.REVIEWS_TARGET)
+    assert f"最大{research_engine.REVIEWS_TARGET}件" in prompt
+
+
+def test_spots_are_asked_in_small_batches(monkeypatch, gemini_stub):
+    """10 施設 × 10 件を 1 リクエストで求めると出力上限に収まらない。少数ずつ分けて聞く。"""
+    monkeypatch.setattr(research_engine, "REVIEW_BACKFILL_BATCH", 3)
+    spots = [{"name": f"店{i}", "reviews": []} for i in range(7)]
+    gemini_stub["results"] = {f"店{i}": [_rev(f"店{i}の声", f"https://x.example/{i}")] for i in range(7)}
+
+    added = backfill_reviews(spots, "新橋", "サウナ", "key")
+
+    assert len(gemini_stub["prompts"]) == 3
+    assert sorted(p.count("- 店") for p in gemini_stub["prompts"]) == [1, 3, 3]
+    asked = sorted(n for p in gemini_stub["prompts"] for n in (f"店{i}" for i in range(7)) if f"- {n}\n" in p + "\n")
+    assert asked == sorted(f"店{i}" for i in range(7))
+    assert added == 7
+    assert all(s["reviews"] == [f"{s['name']}の声"] for s in spots)
+
+
+def test_answers_only_fill_spots_of_their_own_batch(monkeypatch, gemini_stub):
+    """別バッチの施設名が返ってきても、そのバッチで聞いた施設にだけ入れる (二重計上しない)"""
+    monkeypatch.setattr(research_engine, "REVIEW_BACKFILL_BATCH", 1)
+    spots = [{"name": "店A", "reviews": []}, {"name": "店B", "reviews": []}]
+    gemini_stub["results"] = {"店A": [_rev("Aの声")], "店B": [_rev("Bの声")]}
+
+    added = backfill_reviews(spots, "新橋", "サウナ", "key")
+
+    assert added == 2
+    assert spots[0]["reviews"] == ["Aの声"]
+    assert spots[1]["reviews"] == ["Bの声"]
+
+
+def test_one_failed_batch_does_not_drop_the_others(monkeypatch):
+    monkeypatch.setattr(research_engine, "REVIEW_BACKFILL_ENABLED", True)
+    monkeypatch.setattr(research_engine, "REVIEW_BACKFILL_BATCH", 1)
+
+    def _fake_call(model, prompt, api_key, timeout=None):
+        if "- 壊れる店" in prompt:
+            raise RuntimeError("boom")
+        body = json.dumps({"results": [{"name": "動く店", "reviews": [_rev("動く店の声")]}]}, ensure_ascii=False)
+        return {"candidates": [{"content": {"parts": [{"text": "```json\n" + body + "\n```"}]}}]}
+
+    monkeypatch.setattr(research_engine, "call_gemini", _fake_call)
+    spots = [{"name": "壊れる店", "reviews": []}, {"name": "動く店", "reviews": []}]
+
+    assert backfill_reviews(spots, "新橋", "サウナ", "key") == 1
+    assert spots[0]["reviews"] == []
+    assert spots[1]["reviews"] == ["動く店の声"]
+
+
+def test_backfill_prompt_excludes_the_shops_own_copy():
+    prompt = build_review_backfill_prompt(["91° SAUNA"], "新橋", "サウナ", 10)
+
+    assert "紹介文" in prompt
+
+
+@pytest.mark.parametrize(
+    "source,kept",
+    [("https://a.example/1", True), ("http://a.example/1", True), ("", False), ("  ", False),
+     ("javascript:alert(1)", False), ("tabelog.com/x", False), (None, False)],
+)
+def test_drop_unsourced_reviews(source, kept):
+    spot = {"reviews": [{"text": "声", "source_url": source}] if source is not None else ["声"]}
+
+    dropped = research_engine.drop_unsourced_reviews(spot)
+
+    assert dropped == (0 if kept else 1)
+    assert spot["reviews"] == (["声"] if kept else [])
+    assert len(spot["reviews"]) == len(spot["review_sources"])

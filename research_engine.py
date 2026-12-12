@@ -26,7 +26,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from geocoding import geocode_address, haversine_km
+from geocoding import geocode_candidates, haversine_km
 
 # Gemini の無料枠は「モデル単位の 1 日あたりリクエスト数」で切られる
 # (実測: 429 GenerateRequestsPerDayPerProjectPerModel-FreeTier)。
@@ -61,12 +61,36 @@ AREA_MATCH_RADIUS_KM = float(os.environ.get("AREA_MATCH_RADIUS_KM", "3.0"))
 ADDRESS_BACKFILL_ENABLED = os.environ.get("ADDRESS_BACKFILL", "1") != "0"
 ADDRESS_BACKFILL_MAX = int(os.environ.get("ADDRESS_BACKFILL_MAX", "20"))
 
-# クチコミの目標件数。レポートの表示枠 (report_engine の mobile 版が reviews[:8]) に合わせる。
+# クチコミの目標件数 (1 施設あたり)。アプリの「口コミ一覧」とレポートはこの件数まで載せる。
 # 1回目の一括調査でここまで求めると JSON が maxOutputTokens で途切れてスポットごと落ちるため、
 # 本調査とは別リクエストで集める (住所の backfill と同じ形)。
-REVIEWS_TARGET = int(os.environ.get("REVIEWS_TARGET", "8"))
+REVIEWS_TARGET = int(os.environ.get("REVIEWS_TARGET", "10"))
 REVIEW_BACKFILL_ENABLED = os.environ.get("REVIEW_BACKFILL", "1") != "0"
 REVIEW_BACKFILL_MAX = int(os.environ.get("REVIEW_BACKFILL_MAX", "20"))
+# 1 リクエストで聞く施設数。実測 (12/9 10件を1回で依頼) では 1 施設あたり平均 2.5 件しか
+# 返らず、10 施設 × 10 件 (≈1.5 万トークン) は maxOutputTokens=8192 にも収まらない。
+# 3 施設ずつ (≈4,500 トークン) に分け、並列で聞く。
+REVIEW_BACKFILL_BATCH = max(1, int(os.environ.get("REVIEW_BACKFILL_BATCH", "3")))
+REVIEW_BACKFILL_WORKERS = max(1, int(os.environ.get("REVIEW_BACKFILL_WORKERS", "4")))
+
+# Google 検索グラウンディングが返す出典は、Google の転送用 URL のことがある。
+# 実測 (12/11 新橋×サウナ): 出典つきの声 39 件中 11 件がこの形で、一覧に「vertexaisearch」としか出ず、
+# この URL は時間が経つと開けなくなることがある。収集時に転送先 (Location) を読み、実際のページに置き換える。
+GROUNDING_REDIRECT_PREFIX = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/"
+REDIRECT_RESOLVE_TIMEOUT = 5.0
+REDIRECT_RESOLVE_WORKERS = 8
+
+# 口コミの出典ページを実際に開いて、その施設のページかを確かめる。
+# 実測 (12/11 新橋×サウナ): 出典つきの声 39 件中 13 件の出典が、存在しないページ (404) 5 件・
+# 存在しないドメイン 3 件・画像 URL 4 件・別の施設のページ 1 件だった。出典 URL は Gemini が
+# 応答の文章に自分で書いたもので、実際に読んだページとは限らないため。
+REVIEW_SOURCE_CHECK_ENABLED = os.environ.get("REVIEW_SOURCE_CHECK", "1") != "0"
+SOURCE_CHECK_TIMEOUT = 6.0
+SOURCE_CHECK_MAX_BYTES = 768 * 1024
+SOURCE_CHECK_WORKERS = 8
+# 本文がこれより短い 2xx 応答は、自動アクセス向けの確認画面などとみなし「確認できない」扱いにする
+SOURCE_CHECK_MIN_TEXT = 200
+SOURCE_CHECK_LOG_LIMIT = 40
 
 # 公式サイトから OGP 画像を拾うときの制限。HTML は先頭だけ読めば meta に届く。
 OG_FETCH_TIMEOUT = 5.0
@@ -118,6 +142,271 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _head_without_redirect(url: str):
+    """転送を辿らずに HEAD を送り、(ステータス, Location) を返す。テストで差し替える。"""
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+    try:
+        with opener.open(req, timeout=REDIRECT_RESOLVE_TIMEOUT) as res:
+            return res.status, res.headers.get("Location")
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Location") if e.headers else None
+
+
+def resolve_grounding_redirect(url: str) -> str:
+    """Google の転送用 URL なら転送先の URL を返す。それ以外・失敗時は元の URL のまま。
+
+    問い合わせ先は Google の転送用ホストに限り、転送先そのものへはアクセスしない。
+    """
+    if not isinstance(url, str) or not url.startswith(GROUNDING_REDIRECT_PREFIX):
+        return url
+    try:
+        status, location = _head_without_redirect(url)
+    except Exception as e:
+        print(f"[Source] 転送先を確認できません ({type(e).__name__})。元の URL のまま扱います")
+        return url
+    location = (location or "").strip()
+    if 300 <= int(status or 0) < 400 and location.lower().startswith(("http://", "https://")):
+        if not location.startswith(GROUNDING_REDIRECT_PREFIX):
+            return location
+    return url
+
+
+def resolve_source_urls(spots: list[dict], sources: list[dict]) -> int:
+    """口コミの出典と調査の出典にある転送用 URL を、実際のページの URL に置き換える。
+
+    同じ URL は 1 回だけ問い合わせる。置き換えた件数 (延べ) を返す。
+    """
+    targets = set()
+    for spot in spots:
+        for url in spot.get("review_sources") or []:
+            if isinstance(url, str) and url.startswith(GROUNDING_REDIRECT_PREFIX):
+                targets.add(url)
+    for src in sources:
+        url = src.get("uri") if isinstance(src, dict) else None
+        if isinstance(url, str) and url.startswith(GROUNDING_REDIRECT_PREFIX):
+            targets.add(url)
+    if not targets:
+        return 0
+
+    ordered = sorted(targets)
+    with ThreadPoolExecutor(max_workers=min(REDIRECT_RESOLVE_WORKERS, len(ordered))) as pool:
+        resolved = dict(zip(ordered, pool.map(resolve_grounding_redirect, ordered), strict=True))
+
+    replaced = 0
+    for spot in spots:
+        urls = spot.get("review_sources")
+        if not isinstance(urls, list):
+            continue
+        for i, url in enumerate(urls):
+            new = resolved.get(url, url) if isinstance(url, str) else url
+            if new != url:
+                urls[i] = new
+                replaced += 1
+    for src in sources:
+        if isinstance(src, dict) and isinstance(src.get("uri"), str):
+            new = resolved.get(src["uri"], src["uri"])
+            if new != src["uri"]:
+                src["uri"] = new
+                replaced += 1
+    print(f"[Source] 転送用 URL {len(ordered)}種のうち {sum(1 for k, v in resolved.items() if k != v)}種を実際のページに置き換えました")
+    return replaced
+
+
+_NAME_PUNCT_RE = re.compile(r"[\s&・.,'’\"_/!?~〜()\[\]【】「」『』|:：;；\-–—#＃+＊*]+")
+_PAREN_RE = re.compile(r"[（(【\[].*?[)）】\]]")
+# 施設名の照合で、それだけでは決め手にならない語 (業態・地名・店舗の区別)
+_GENERIC_NAME_TOKENS = {
+    "sauna", "spa", "サウナ", "スパ", "温泉", "銭湯", "カフェ", "cafe", "coffee", "hotel", "ホテル",
+    "ginza", "shinbashi", "shimbashi", "tokyo", "east", "west", "north", "south",
+    "銀座", "新橋", "東京", "本店", "支店", "別館", "新館", "店",
+}
+_SCRIPT_STYLE_RE = re.compile(r"<(script|style|noscript)\b.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+_TAG_RE = re.compile(r"<[^>]+>")
+_CHARSET_ALIASES = {"windows-31j": "cp932", "shift_jis": "cp932", "shift-jis": "cp932", "sjis": "cp932", "x-sjis": "cp932", "ms932": "cp932"}
+_META_CHARSET_RE = re.compile(rb"charset\s*=\s*[\"']?\s*([A-Za-z0-9_\-]+)", re.IGNORECASE)
+
+
+def _name_fold(text: str) -> str:
+    """施設名の照合用の正規化 (全角/半角・大小文字・記号と空白の揺れを吸収)"""
+    return _NAME_PUNCT_RE.sub("", unicodedata.normalize("NFKC", str(text or "")).casefold())
+
+
+def _name_keys(name: str) -> list[str]:
+    """ページ本文に現れれば「その施設のページ」とみなす手がかりの一覧。"""
+    raw = unicodedata.normalize("NFKC", str(name or ""))
+    keys = []
+    # 全体 / 括弧を全部除いたもの / 【旧 …】のような注記だけ除いたもの (「En（えん）」の読みは残す)
+    for variant in (raw, _PAREN_RE.sub(" ", raw), re.sub(r"[【\[].*?[】\]]", " ", raw)):
+        key = _name_fold(variant)
+        if len(key) >= 3:
+            keys.append(key)
+    # 括弧の中 (旧店名など) と、空白で区切られた語のうち固有のもの
+    pieces = re.split(r"[\s　/・()（）【】\[\]]+", raw)
+    for piece in pieces:
+        key = _name_fold(piece)
+        if not key or key in _GENERIC_NAME_TOKENS:
+            continue
+        minimum = 5 if key.isascii() else 3
+        if len(key) >= minimum:
+            keys.append(key)
+    # 「BAN SAUNA GINZA EAST.」のように語が全て一般語なら、先頭からの連結を手がかりにする
+    words = [_name_fold(w) for w in pieces if _name_fold(w)]
+    for n in range(len(words) - 1, 1, -1):
+        joined = "".join(words[:n])
+        if len(joined) >= 6:
+            keys.append(joined)
+    # 「91°」のように数字と記号だけの語は、温度や番地としてどのページにも出てくるので使わない
+    keys = [k for k in keys if sum(unicodedata.category(c).startswith("L") for c in k) >= 2]
+    return list(dict.fromkeys(keys))
+
+
+def _fetch_source_page(url: str) -> tuple[int, str, str]:
+    """出典ページを取得し (ステータス, Content-Type, 本文テキスト) を返す。通信の失敗は 0。
+
+    転送は 1 ホップずつ is_public_http_url に通す (内部アドレスへ誘導されたら止める)。
+    """
+    opener = urllib.request.build_opener(_ValidatedRedirect)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "ja,en;q=0.5",
+    })
+    try:
+        with opener.open(req, timeout=SOURCE_CHECK_TIMEOUT) as res:
+            status = getattr(res, "status", 200) or 200
+            ctype = (res.headers.get("Content-Type") or "").lower()
+            if ctype and "html" not in ctype:
+                return status, ctype, ""
+            raw = res.read(SOURCE_CHECK_MAX_BYTES)
+            charset = res.headers.get_content_charset()
+    except urllib.error.HTTPError as e:
+        return e.code, "", ""
+    except Exception:
+        return 0, "", ""
+    if not charset:
+        m = _META_CHARSET_RE.search(raw[:4096])
+        charset = m.group(1).decode("ascii", "ignore") if m else "utf-8"
+    # 実測: じゃらんは Content-Type で windows-31j を名乗る (Python の名前は cp932)。
+    # Shift_JIS 宣言のページも機種依存文字 (①・髙 など) を含むことが多いので cp932 で読む。
+    charset = _CHARSET_ALIASES.get(charset.strip().lower(), charset.strip())
+    try:
+        doc = raw.decode(charset, errors="ignore")
+    except LookupError:
+        doc = raw.decode("utf-8", errors="ignore")
+    text = html.unescape(_TAG_RE.sub(" ", _SCRIPT_STYLE_RE.sub(" ", doc)))
+    return status, ctype or "text/html", text
+
+
+# 200 のまま「無い」と答えるページ (soft 404) の決まり文句。_name_fold 済みの形で持つ。
+_GONE_PHRASES = tuple(
+    _name_fold(p)
+    for p in (
+        "掲載終了しました", "掲載を終了しました", "ページが見つかりません", "ページは見つかりませんでした",
+        "お探しのページは", "ページは存在しません", "ページが存在しません", "記事は削除されました",
+        "page not found", "404 not found",
+    )
+)
+
+
+_SEARCH_HOSTS = ("google.", "bing.com", "search.yahoo.", "duckduckgo.com")
+
+
+def is_search_result_url(url: str) -> bool:
+    """検索エンジンの検索結果ページか。検索語に施設名が入るので、開くと施設名が「見つかって」しまう。
+
+    実測 (12/11 新橋×サウナ): 口コミ 4 件の出典が
+    https://search.google.com/search/reviews?q=オアシスサウナ+アスティル+新橋+口コミ だった。
+    """
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if not any(h in host for h in _SEARCH_HOSTS):
+        return False
+    # Google マップの施設ページ (maps.google.com/?cid= など) は検索結果ではない
+    if host.startswith("maps.") or parsed.path.startswith("/maps"):
+        return False
+    return "/search" in parsed.path or "q=" in parsed.query
+
+
+def judge_review_source(name: str, page: tuple[int, str, str] | str | None) -> tuple[bool, str]:
+    """取得した出典ページから、その口コミを載せてよいかを決める。(載せるか, 理由)。
+
+    page が None は「URL として取得を許可できない」(存在しないドメイン・内部アドレスなど)。
+    断られた・時間切れなど確かめられないときは載せる (確かめようがない大手サイトを一律に落とさない)。
+    """
+    if page is None:
+        return False, "取得できないドメイン"
+    if page == "search":
+        return False, "検索結果の URL (出典ではない)"
+    status, ctype, text = page
+    if status in (404, 410):
+        return False, "存在しないページ"
+    if status == 0 or status >= 400:
+        return True, "確認できない (アクセス拒否・時間切れ)"
+    if ctype.startswith("image/"):
+        return False, "画像 (ページではない)"
+    if "html" not in ctype:
+        return True, "確認できない (HTML 以外)"
+    folded = _name_fold(text)
+    if any(key in folded for key in _name_keys(name)):
+        return True, "施設名を確認"
+    # 実測 (12/11 楽天トラベル): 200 のまま「指定されたページは掲載終了しました。」だけを返す。
+    # 本文が短いので確認画面と区別できず、そのまま載っていた。
+    if any(phrase in folded for phrase in _GONE_PHRASES):
+        return False, "存在しないページ (掲載終了など)"
+    if len(folded) < SOURCE_CHECK_MIN_TEXT:
+        return True, "確認できない (本文が読めない)"
+    return False, "施設名がページにない (別の施設の可能性)"
+
+
+def verify_review_sources(spots: list[dict]) -> int:
+    """口コミの出典ページを開いて確かめ、載せられないものを外す。外した件数を返す。"""
+    if not REVIEW_SOURCE_CHECK_ENABLED:
+        return 0
+    urls = sorted({u for s in spots for u in (s.get("review_sources") or []) if has_review_source(u)})
+    if not urls:
+        return 0
+
+    def _load(url: str):
+        if is_search_result_url(url):
+            return url, "search"
+        if not is_public_http_url(url):
+            return url, None
+        return url, _fetch_source_page(url)
+
+    with ThreadPoolExecutor(max_workers=min(SOURCE_CHECK_WORKERS, len(urls))) as pool:
+        pages = dict(pool.map(_load, urls))
+
+    removed = 0
+    reasons: dict[str, int] = {}
+    dropped: list[str] = []
+    for spot in spots:
+        normalize_spot_reviews(spot)
+        kept_texts, kept_sources = [], []
+        for text, url in zip(spot["reviews"], spot["review_sources"], strict=True):
+            ok, why = judge_review_source(spot.get("name", ""), pages.get(url)) if has_review_source(url) else (False, "出典なし")
+            reasons[why] = reasons.get(why, 0) + 1
+            if ok:
+                kept_texts.append(text)
+                kept_sources.append(url)
+            else:
+                removed += 1
+                dropped.append(f"{spot.get('name', '')[:20]} | {why} | {str(url)[:120]}")
+        spot["reviews"] = kept_texts
+        spot["review_sources"] = kept_sources
+    summary = " / ".join(f"{k} {v}件" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]))
+    print(f"[Source Check] 出典ページ {len(urls)}件を確認し、口コミ {removed}件を外しました ({summary})")
+    # 外した出典は後から人が開いて確かめられるように残す (公開ページの URL だけで、本文は残さない)
+    for line in dropped[:SOURCE_CHECK_LOG_LIMIT]:
+        print(f"[Source Check] 外した出典: {line}")
+    if len(dropped) > SOURCE_CHECK_LOG_LIMIT:
+        print(f"[Source Check] ほか {len(dropped) - SOURCE_CHECK_LOG_LIMIT}件")
+    return removed
 
 
 def download_and_crop_image(url: str, output_path: Path, target_w: int = 1200, target_h: int = 800) -> bool:
@@ -333,8 +622,9 @@ Google 検索を必ず使い、エリア「{area}」における「{theme}」の
 【厳守事項】
 1. 検索で実在が確認できた施設のみを挙げること。推測で店名・住所・料金を創作しないこと。
 2. 確認できなかった項目は、値を空文字 "" にすること。埋め合わせの作り話をしないこと。
-3. クチコミ (reviews) には、検索結果に実際に存在した利用者の声の要約のみを入れること。
-   実在のクチコミが見つからない場合は空配列 [] にすること。
+3. クチコミ (reviews) には、検索結果に実際に存在した利用者の声の要約のみを、1施設あたり最大2件入れること。
+   各要素は {{"text": 要約, "source_url": その声を確認できたページのURL}} とし、URLを示せない声は入れないこと。
+   店・運営者自身の紹介文や広告文は利用者の声ではないので入れないこと。見つからない場合は空配列 [] にすること。
 4. テーマが「個室」「接待」を含む場合は、個室の有無を検索で確認できた施設を優先すること。
 5. 住所は地図生成に使うため、検索で確認できた施設は必ず正式表記 (東京都…丁目…番…) で
    記載すること。ただし確認できない場合に住所を創作してはならない (空文字のままにする)。
@@ -366,7 +656,7 @@ Google 検索を必ず使い、エリア「{area}」における「{theme}」の
       "key_topics": ["特徴1", "特徴2", "特徴3", "特徴4"],
       "pricing": "昼: … ｜ 夜: …",
       "popular_times": {{"peak_time": "", "quiet_time": ""}},
-      "reviews": ["実在するクチコミの要約1", "要約2"],
+      "reviews": [{{"text": "実在する利用者のクチコミの要約", "source_url": "https://…"}}],
       "photo_urls": ["公式サイト等にある画像の直リンクURL (無ければ空配列)"]
     }}
   ]
@@ -415,6 +705,41 @@ def _extract_text_and_sources(res_json: dict) -> tuple[str, list[dict], list[str
             sources.append({"title": web.get("title", ""), "uri": web["uri"]})
     queries = list(gm.get("webSearchQueries", []) or [])
     return text, sources, queries
+
+
+def describe_empty_response(res_json) -> str:
+    """本文が空だった Gemini 応答について、原因の手がかりを 1 行にまとめる (ログ用)。
+
+    finishReason (SAFETY / RECITATION / MAX_TOKENS など)、promptFeedback.blockReason、
+    部品の種類、トークン数を並べる。本文やキーは含めない。
+    """
+    if not isinstance(res_json, dict):
+        return f"応答が辞書ではない ({type(res_json).__name__})"
+    items = []
+    feedback = res_json.get("promptFeedback") or {}
+    if feedback.get("blockReason"):
+        items.append(f"blockReason={feedback['blockReason']}")
+    candidates = res_json.get("candidates") or []
+    items.append(f"candidates={len(candidates)}")
+    if candidates:
+        cand = candidates[0] if isinstance(candidates[0], dict) else {}
+        items.append(f"finishReason={cand.get('finishReason', '?')}")
+        if cand.get("finishMessage"):
+            items.append(f"finishMessage={str(cand['finishMessage'])[:120]}")
+        parts = (cand.get("content") or {}).get("parts") or []
+        kinds = sorted({k for part in parts if isinstance(part, dict) for k in part})
+        items.append(f"parts={len(parts)}" + (f"[{','.join(kinds)}]" if kinds else ""))
+        gm = cand.get("groundingMetadata") or {}
+        items.append(f"検索クエリ={len(gm.get('webSearchQueries') or [])}")
+    usage = res_json.get("usageMetadata") or {}
+    if usage:
+        items.append(
+            "tokens(入力/出力/思考)="
+            f"{usage.get('promptTokenCount', '?')}/{usage.get('candidatesTokenCount', 0)}/{usage.get('thoughtsTokenCount', 0)}"
+        )
+    if res_json.get("modelVersion"):
+        items.append(f"modelVersion={res_json['modelVersion']}")
+    return ", ".join(items)
 
 
 def _normalize_name(name: str) -> str:
@@ -538,6 +863,25 @@ def normalize_spot_reviews(spot: dict) -> None:
     spot["review_sources"] = sources
 
 
+def has_review_source(url) -> bool:
+    return isinstance(url, str) and url.strip().lower().startswith(("http://", "https://"))
+
+
+def drop_unsourced_reviews(spot: dict) -> int:
+    """出典 URL の無いクチコミを外し、外した件数を返す。
+
+    実測 (12/9 高田馬場×隠れ家イタリアン): 1 回目の応答の声 25 件中 10 件に出典が無く、
+    「〜を承っております」のような店の紹介文が利用者の声として混ざっていた。
+    出典を示せない声は実在の裏取りができないため、掲載しない。
+    """
+    normalize_spot_reviews(spot)
+    kept = [(t, u) for t, u in zip(spot["reviews"], spot["review_sources"], strict=True) if has_review_source(u)]
+    dropped = len(spot["reviews"]) - len(kept)
+    spot["reviews"] = [t for t, _ in kept]
+    spot["review_sources"] = [u.strip() for _, u in kept]
+    return dropped
+
+
 def merge_reviews(spot: dict, incoming) -> int:
     """出典付きのクチコミを既存へ追記する。既存は消さず、重複と出典無しは採らない。"""
     if not isinstance(incoming, list):
@@ -580,10 +924,32 @@ def build_review_backfill_prompt(names: list[str], area: str, theme: str, target
 - 1施設あたり最大{target}件。1件は60〜120字程度の要約にすること。
 - text ごとに、その声を確認できたページの URL を source_url に必ず入れること。
   URL を示せない声は挙げないこと。
+- 施設の運営者自身による紹介文や広告文 (「〜を承っております」など) は利用者の声ではないので入れないこと。
 - 入力した施設名を name にそのまま使い、勝手に別施設へ置き換えないこと。
 - 出力は ```json ... ``` の中に次の形のJSONのみ。前置き・解説は不要。
 
 {{"results": [{{"name": "施設名", "reviews": [{{"text": "クチコミの要約", "source_url": "https://…"}}]}}]}}"""
+
+
+def _ask_reviews(batch: list[dict], area: str, theme: str, api_key: str, models: tuple) -> list:
+    """1 バッチ分の施設についてクチコミを問い合わせ、results 配列を返す。失敗時は []。"""
+    prompt = build_review_backfill_prompt([s["name"] for s in batch], area, theme, REVIEWS_TARGET)
+    for model in models:
+        try:
+            text, _sources, _queries = _extract_text_and_sources(call_gemini(model, prompt, api_key))
+        except Exception as e:
+            print(f"[Review Backfill] {model} で失敗: {type(e).__name__}")
+            continue
+        if not text:
+            continue
+        try:
+            rows = extract_json_from_text(text).get("results", [])
+        except Exception as e:
+            print(f"[Review Backfill] 応答を解析できません: {e}")
+            continue
+        return rows if isinstance(rows, list) else []
+    print(f"[Review Backfill] {len(batch)}件分のクチコミを取得できませんでした (既存のまま扱います)")
+    return []
 
 
 def backfill_reviews(
@@ -593,7 +959,7 @@ def backfill_reviews(
     api_key: str,
     models: tuple = DEFAULT_MODELS,
 ) -> int:
-    """クチコミが目標件数に届かないスポットについて、追加の1リクエストで補完する。
+    """クチコミが目標件数に届かないスポットについて、少数ずつの追加リクエストで補完する。
 
     1回目の一括調査でクチコミまで求めると maxOutputTokens で JSON が途切れ、
     切り詰め修復でスポットごと落ちる。そのため住所と同じく対象を絞って聞き直す。
@@ -610,39 +976,28 @@ def backfill_reviews(
         return 0
     targets = targets[:REVIEW_BACKFILL_MAX]
 
-    prompt = build_review_backfill_prompt([s["name"] for s in targets], area, theme, REVIEWS_TARGET)
-    text = ""
-    for model in models:
-        try:
-            text, _sources, _queries = _extract_text_and_sources(call_gemini(model, prompt, api_key))
-        except Exception as e:
-            print(f"[Review Backfill] {model} で失敗: {type(e).__name__}")
-            continue
-        if text:
-            break
-    if not text:
-        print("[Review Backfill] クチコミの追加取得ができませんでした (既存のまま扱います)")
-        return 0
+    batches = [targets[i:i + REVIEW_BACKFILL_BATCH] for i in range(0, len(targets), REVIEW_BACKFILL_BATCH)]
+    workers = min(REVIEW_BACKFILL_WORKERS, len(batches))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            answers = list(pool.map(lambda b: _ask_reviews(b, area, theme, api_key, models), batches))
+    else:
+        answers = [_ask_reviews(b, area, theme, api_key, models) for b in batches]
 
-    try:
-        rows = extract_json_from_text(text).get("results", [])
-    except Exception as e:
-        print(f"[Review Backfill] 応答を解析できません: {e}")
-        return 0
-
-    by_name = {_normalize_name(s["name"]): s for s in targets}
     added = 0
     filled_spots = 0
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        spot = by_name.get(_normalize_name(row.get("name")))
-        if not spot:
-            continue
-        got = merge_reviews(spot, row.get("reviews"))
-        added += got
-        if got:
-            filled_spots += 1
+    for batch, rows in zip(batches, answers, strict=True):
+        by_name = {_normalize_name(s["name"]): s for s in batch}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            spot = by_name.get(_normalize_name(row.get("name")))
+            if not spot:
+                continue
+            got = merge_reviews(spot, row.get("reviews"))
+            added += got
+            if got:
+                filled_spots += 1
 
     print(f"[Review Backfill] {len(targets)}件中 {filled_spots}件にクチコミを合計 {added}件追加しました")
     return added
@@ -658,6 +1013,16 @@ def _area_tokens(area: str) -> list[str]:
     return [t for t in tokens if t]
 
 
+def _nearest(cands: list[tuple[float, float]], ref: tuple[float, float]) -> tuple[tuple[float, float] | None, float]:
+    """候補のうち基準に最も近いものと、その距離"""
+    best, best_d = None, float("inf")
+    for c in cands:
+        d = haversine_km(ref, c)
+        if d < best_d:
+            best, best_d = c, d
+    return best, best_d
+
+
 def verify_area_match(
     spots: list[dict],
     area: str,
@@ -667,7 +1032,13 @@ def verify_area_match(
 
     基準座標の求め方に注意: 「新橋」のような地名だけを国土地理院へ渡すと、全国の
     同名地点の先頭 (実測では宮城県) が返るため基準に使えない。そこで
-    「住所にエリア名を含むスポット」を先に確定させ、その重心を基準座標とする。
+    「住所にエリア名を含むスポット」を先に確定させ、その位置を基準座標とする。
+
+    もう一つの落とし穴: 都道府県の無い住所 (「新橋2-15-5」) も全国の同名地点が返り、
+    先頭は宮城県石巻市だった。これを 4 件の重心に混ぜると基準が約 84 km ずれ、
+    本当に新橋にある施設が「別エリア」として落ち、地図も東京〜宮城に広がった。
+    そのため住所ごとに候補をすべて取り、「多くの住所の候補が集まる地点」を基準にし、
+    各住所は基準に最も近い候補を採る。基準から離れた候補しか無い住所は位置を使わない。
 
     判定は 3 通り:
       - address にエリア名を含む            -> 一致 (method="address")
@@ -677,19 +1048,39 @@ def verify_area_match(
     基準座標を 1 件も確定できない場合は、除外の根拠が無いため誰も落とさない。
     """
     tokens = _area_tokens(area)
-    anchors: list[tuple[float, float]] = []
+    anchors: list[tuple[dict, list[tuple[float, float]]]] = []
 
-    # 第1段: 住所にエリア名を含むものを基準として確定する
+    # 第1段: 住所にエリア名を含むものを基準の候補にする
     for s in spots:
         addr = (s.get("address") or "").strip()
         if addr and any(t in addr for t in tokens):
             s["area_match"] = "address"
-            coord = geocode_address(addr)
-            if coord:
-                s["lat"], s["lon"] = coord
-                anchors.append(coord)
+            cands = geocode_candidates(addr)
+            if cands:
+                anchors.append((s, cands))
 
-    if not anchors:
+    # 最も多くの住所の候補が radius_km 以内に集まる地点を探す (同数なら検索結果の上位を優先)
+    seed: tuple[float, float] | None = None
+    seed_score = 0
+    for _, cands in anchors:
+        for c in cands:
+            score = sum(1 for _, other in anchors if _nearest(other, c)[1] <= radius_km)
+            if score > seed_score:
+                seed, seed_score = c, score
+
+    points: list[tuple[float, float]] = []
+    if seed is not None:
+        for s, cands in anchors:
+            coord, distance = _nearest(cands, seed)
+            if distance <= radius_km:
+                s["lat"], s["lon"] = coord
+                points.append(coord)
+            else:
+                # 住所にエリア名はあるが、同名の別の土地しか見つからない。残すが地図には載せない
+                s["position_unconfirmed"] = True
+                print(f"[Area Filter] 位置を確定できない住所 (同名の別地点のみ): {s.get('name', '?')} ({s.get('address', '')[:24]})")
+
+    if not points:
         # 基準が作れない = 遠い近いを判断する根拠が無い。憶測で落とさない。
         for s in spots:
             s.setdefault("area_match", "unverified")
@@ -697,8 +1088,8 @@ def verify_area_match(
         return spots, []
 
     ref = (
-        sum(c[0] for c in anchors) / len(anchors),
-        sum(c[1] for c in anchors) / len(anchors),
+        sum(c[0] for c in points) / len(points),
+        sum(c[1] for c in points) / len(points),
     )
 
     kept: list[dict] = []
@@ -709,13 +1100,12 @@ def verify_area_match(
             continue
 
         addr = (s.get("address") or "").strip()
-        coord = geocode_address(addr) if addr else None
+        coord, distance = _nearest(geocode_candidates(addr) if addr else [], ref)
         if not coord:
             s["area_match"] = "unverified"
             kept.append(s)
             continue
 
-        distance = haversine_km(ref, coord)
         s["distance_km"] = round(distance, 2)
         if distance <= radius_km:
             s["lat"], s["lon"] = coord
@@ -853,7 +1243,7 @@ def run_autonomous_research(
     ungrounded: tuple[dict, list, list] | None = None
 
     # 不良応答は間欠的 (同じ条件の再実行では正常な JSON が返った) なので、パースに
-    # 失敗したモデルは 1 巡したあとに 1 度だけ再試行する。無料枠を食い潰さないよう
+    # 失敗したモデルと空の応答を返したモデルは 1 巡したあとに 1 度だけ再試行する。無料枠を食い潰さないよう
     # 再試行は全体で PARSE_RETRY_BUDGET 回まで。
     queue = list(models)
     retry_budget = PARSE_RETRY_BUDGET
@@ -876,7 +1266,17 @@ def run_autonomous_research(
 
         cand_text, cand_sources, cand_queries = _extract_text_and_sources(res_json)
         if not cand_text:
-            reasons.append(f"{model}: 応答テキストが空")
+            # 実測 (12/11 プレビュー): flash-lite が 2 秒で空の応答を返し、理由がどこにも残らなかった
+            detail = describe_empty_response(res_json)
+            reasons.append(f"{model}: 応答テキストが空 ({detail})")
+            print(f"[Warning] モデル '{model}' の応答テキストが空です ({detail})")
+            # 実測 (12/11): finishReason=STOP のまま本文の部品が 0 個。同じ日の別の回では
+            # 同じモデルが検索付きで正常に答えており、間欠的な不調とみて 1 度だけ再試行する
+            if retry_budget > 0 and model not in retried:
+                retried.add(model)
+                retry_budget -= 1
+                queue.append(model)
+                print(f"[Research Engine] '{model}' は空の応答だったため後で再試行します")
             continue
 
         try:
@@ -947,9 +1347,19 @@ def run_autonomous_research(
     for s in data["spots"]:
         normalize_spot_reviews(s)
 
+    unsourced_dropped = 0
+    sources_resolved = 0
+    sources_rejected = 0
     if grounded:
+        unsourced_dropped = sum(drop_unsourced_reviews(s) for s in data["spots"])
+        if unsourced_dropped:
+            print(f"[Research Engine] 出典の無いクチコミ {unsourced_dropped}件を掲載対象から外しました")
         _notify(progress, "reviews", f"{len(data['spots'])} 件の利用者の声を出典つきで集めています")
         reviews_added = backfill_reviews(data["spots"], area, theme, key, models)
+        sources_resolved = resolve_source_urls(data["spots"], sources)
+        if REVIEW_SOURCE_CHECK_ENABLED and any(s.get("reviews") for s in data["spots"]):
+            _notify(progress, "reviews", "口コミの出典ページを開いて、施設のページか確かめています")
+        sources_rejected = verify_review_sources(data["spots"])
     else:
         # 検索が走っていない応答の「利用者の声」は実在の裏取りが無い。載せない。
         dropped = sum(len(s["reviews"]) for s in data["spots"])
@@ -972,6 +1382,9 @@ def run_autonomous_research(
     meta["address_backfill_attempted"] = backfilled
     meta["grounding_status"] = "grounded" if grounded else "ungrounded"
     meta["reviews_backfilled_count"] = reviews_added
+    meta["reviews_unsourced_dropped"] = unsourced_dropped
+    meta["source_redirects_resolved"] = sources_resolved
+    meta["reviews_source_rejected"] = sources_rejected
     meta["reviews_total"] = sum(len(s.get("reviews") or []) for s in data["spots"])
     meta["area_verified_count"] = sum(1 for s in data["spots"] if s.get("area_match") in ("address", "proximity"))
     meta["area_unverified_count"] = sum(1 for s in data["spots"] if s.get("area_match") == "unverified")

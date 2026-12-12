@@ -367,6 +367,28 @@ def test_search_spelling_table_is_identical_in_python_and_javascript():
     assert pairs == store.SPELLING_VARIANTS
 
 
+def test_frontend_counts_only_sourced_reviews_as_reviews():
+    """出典 URL の無い文章 (以前の調査で店の紹介文が混ざっていた) を口コミとして数えない。
+    件数・カードのプレビュー・絞り込み・施設の選択肢は sourcedReviews を通すこと。"""
+    from conftest import REPO_ROOT
+
+    source = (REPO_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+    assert "const sourcedReviews = (spot) => (spot.reviews || []).filter((r) => isHttp(r.source));" in source
+    assert "const unsourcedReviews = (spot) => (spot.reviews || []).filter((r) => !isHttp(r.source));" in source
+    # 生の reviews 配列から件数を取る箇所が残っていないこと
+    assert "(s.reviews || []).length" not in source
+    assert "const reviews = spot.reviews" not in source
+    assert "job.reviews_total" not in source
+
+
+def test_review_api_marks_unsourced_text_with_an_empty_source(client, stub_research):
+    """画面が出典の有無で振り分けられるよう、API は出典の無い文章の source を空で返す。
+    SAMPLE_DATA の口コミは review_sources の無い以前の形式 (出典なし) で保存されている。"""
+    job_id = _run(client)["job_id"]
+    report = client.get(f"/api/reports/{job_id}", headers=AUTH).json()
+    assert report["spots"][0]["reviews"] == [{"text": "静かな個室で接待に使えた。", "source": ""}]
+
+
 # ---------------------------------------------------------------- 永続保管
 @pytest.fixture
 def persistent_app(app_module, monkeypatch, tmp_path):
