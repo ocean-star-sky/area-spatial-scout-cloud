@@ -59,6 +59,9 @@ PHOTO_MAX_BYTES = 15 * 1024 * 1024
 # 64x64 に縮めて各色を 16 段階に丸めたときの色数。これ未満は文字だけのバナーやロゴの図柄とみなす
 # (実測: 施設の写真 230〜610 色 / 予約バナー 59 色 / ロゴ 15 色)
 PHOTO_MIN_COLORS = 100
+# 白 (ほぼ白) の画素がこの割合以上なら、白地のロゴや案内画像とみなす
+# (実測: 施設の写真 0〜26% / 白地のロゴ 55%)
+PHOTO_MAX_WHITE = 0.45
 # 写真は施設ごとに別サイトから取るので並列にできる。直列だと 1 件 5 秒のタイムアウトが
 # 件数ぶん積み上がり、調査全体の待ち時間の大半を占めることがある。
 PHOTO_WORKERS = int(os.environ.get("PHOTO_WORKERS", "6"))
@@ -275,8 +278,33 @@ def _name_keys(name: str) -> list[str]:
     return list(dict.fromkeys(keys))
 
 
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+
+
+def _page_title(doc: str) -> str:
+    """ページの <title> と og:title (写真をその施設のものとみなしてよいかの判断に使う)"""
+    parts = []
+    m = _TITLE_RE.search(doc)
+    if m:
+        parts.append(html.unescape(_TAG_RE.sub(" ", m.group(1))).strip())
+    for tag in _META_TAG_RE.finditer(doc):
+        key = _META_KEY_RE.search(tag.group(0))
+        if key and key.group(1).lower() == "og:title":
+            val = _META_CONTENT_RE.search(tag.group(0))
+            if val:
+                parts.append(html.unescape(val.group(1)).strip())
+            break
+    return " ".join(p for p in parts if p)[:300]
+
+
+def title_names_facility(name: str, title: str) -> bool:
+    """ページの題名にその施設の名前が入っているか"""
+    folded = _name_fold(title or "")
+    return bool(folded) and any(key in folded for key in _name_keys(name))
+
+
 def _fetch_source_page(url: str) -> tuple:
-    """出典ページを取得し (ステータス, Content-Type, 本文テキスト, 代表画像URL) を返す。通信の失敗は 0。
+    """出典ページを取得し (ステータス, Content-Type, 本文テキスト, 代表画像URL, 題名) を返す。通信の失敗は 0。
 
     転送は 1 ホップずつ is_public_http_url に通す (内部アドレスへ誘導されたら止める)。
     代表画像 (og:image) はここで一緒に読み、写真の取得で同じページを開き直さない。
@@ -293,14 +321,14 @@ def _fetch_source_page(url: str) -> tuple:
             status = getattr(res, "status", 200) or 200
             ctype = (res.headers.get("Content-Type") or "").lower()
             if ctype and "html" not in ctype:
-                return status, ctype, "", []
+                return status, ctype, "", [], ""
             raw = res.read(SOURCE_CHECK_MAX_BYTES)
             charset = res.headers.get_content_charset()
             final_url = res.geturl() or url
     except urllib.error.HTTPError as e:
-        return e.code, "", "", []
+        return e.code, "", "", [], ""
     except Exception:
-        return 0, "", "", []
+        return 0, "", "", [], ""
     if not charset:
         m = _META_CHARSET_RE.search(raw[:4096])
         charset = m.group(1).decode("ascii", "ignore") if m else "utf-8"
@@ -312,7 +340,7 @@ def _fetch_source_page(url: str) -> tuple:
     except LookupError:
         doc = raw.decode("utf-8", errors="ignore")
     text = html.unescape(_TAG_RE.sub(" ", _SCRIPT_STYLE_RE.sub(" ", doc)))
-    return status, ctype or "text/html", text, _og_image_urls(final_url, doc)
+    return status, ctype or "text/html", text, _og_image_urls(final_url, doc), _page_title(doc)
 
 
 # 200 のまま「無い」と答えるページ (soft 404) の決まり文句。_name_fold 済みの形で持つ。
@@ -414,9 +442,13 @@ def verify_review_sources(spots: list[dict]) -> int:
                 dropped.append(f"{spot.get('name', '')[:20]} | {why} | {str(url)[:120]}")
         spot["reviews"] = kept_texts
         spot["review_sources"] = kept_sources
-        # 出典として残したページの代表画像 (写真の取得で使う。保存前に消す)
+        # 出典として残したページの代表画像 (写真の取得で使う。保存前に消す)。
+        # 題名にその施設の名前があるページに限る。まとめ記事 (「新橋駅サウナおすすめ4選」) の
+        # 見出し画像や、複数の施設を並べた画像を、その施設の写真として出さないため (実測)。
         spot["_source_images"] = {
-            u: list(pages[u][3]) for u in kept_sources if isinstance(pages.get(u), tuple) and len(pages[u]) > 3
+            u: list(pages[u][3])
+            for u in kept_sources
+            if isinstance(pages.get(u), tuple) and len(pages[u]) > 4 and title_names_facility(spot.get("name", ""), pages[u][4])
         }
     summary = " / ".join(f"{k} {v}件" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]))
     print(f"[Source Check] 出典ページ {len(urls)}件を確認し、口コミ {removed}件を外しました ({summary})")
@@ -432,6 +464,13 @@ def photo_color_count(img: Image.Image) -> int:
     """写真らしさの目安: 64x64 に縮め、各色を 16 段階に丸めたときの色の数"""
     small = img.convert("RGB").resize((64, 64)).point(lambda v: v >> 4 << 4)
     return len(small.getcolors(64 * 64) or [])
+
+
+def photo_white_share(img: Image.Image) -> float:
+    """ほぼ白 (各色 236 以上) の画素の割合 (64x64 に縮めて数える)"""
+    raw = img.convert("RGB").resize((64, 64)).tobytes()  # Pillow の版に依らない読み方
+    white = sum(1 for i in range(0, len(raw), 3) if raw[i] > 235 and raw[i + 1] > 235 and raw[i + 2] > 235)
+    return white / (64 * 64)
 
 
 def download_and_crop_image(url: str, output_path: Path, target_w: int = 1200, target_h: int = 800) -> bool:
@@ -468,6 +507,9 @@ def download_and_crop_image(url: str, output_path: Path, target_w: int = 1200, t
             colors = photo_color_count(img)
             if colors < PHOTO_MIN_COLORS:
                 raise ValueError(f"写真ではなく図柄のようです (色数 {colors})")
+            white = photo_white_share(img)
+            if white >= PHOTO_MAX_WHITE:
+                raise ValueError(f"白地のロゴや案内画像のようです (白 {white:.0%})")
             img.save(output_path, "JPEG", quality=85)
         return True
     except Exception as e:

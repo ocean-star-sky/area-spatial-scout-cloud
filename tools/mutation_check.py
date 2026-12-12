@@ -747,8 +747,8 @@ MUTATIONS = [
     (
         "外した出典ページの画像も写真の候補にする",
         "research_engine.py",
-        "            u: list(pages[u][3]) for u in kept_sources if isinstance(pages.get(u), tuple) and len(pages[u]) > 3",
-        "            u: list(pages[u][3]) for u in urls if isinstance(pages.get(u), tuple) and len(pages[u]) > 3",
+        "            for u in kept_sources\n            if isinstance(pages.get(u), tuple)",
+        "            for u in urls\n            if isinstance(pages.get(u), tuple)",
         "tests/test_source_check.py::test_images_are_kept_only_for_sources_that_hold_up",
     ),
     (
@@ -757,6 +757,20 @@ MUTATIONS = [
         '        s.pop("_source_images", None)\n',
         "",
         "tests/test_source_check.py::test_cached_source_images_are_not_saved",
+    ),
+    (
+        "まとめ記事の見出し画像もその施設の写真にする",
+        "research_engine.py",
+        'and len(pages[u]) > 4 and title_names_facility(spot.get("name", ""), pages[u][4])',
+        "and len(pages[u]) > 4",
+        "tests/test_source_check.py::test_images_of_roundup_articles_are_not_used",
+    ),
+    (
+        "白地のロゴも写真にする",
+        "research_engine.py",
+        "            if white >= PHOTO_MAX_WHITE:",
+        "            if False:",
+        "tests/test_photos.py::test_logos_on_white_are_not_used_as_photos",
     ),
 ]
 

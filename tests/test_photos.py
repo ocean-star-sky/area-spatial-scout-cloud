@@ -231,3 +231,23 @@ def test_flat_graphics_are_not_used_as_photos(serve, tmp_path):
     out = tmp_path / "p.jpg"
     assert research_engine.download_and_crop_image("https://a.example/banner.png", out) is False
     assert not out.exists()
+
+
+def test_logos_on_white_are_not_used_as_photos(serve, tmp_path):
+    """白地のロゴ (実測: グランハマーのロゴ、白 55%) は色数があっても写真にしない"""
+    img = Image.new("RGB", (1200, 800), "white")
+    grad = Image.merge(
+        "RGB",
+        [
+            Image.linear_gradient("L").resize((500, 300)),
+            Image.linear_gradient("L").rotate(90).resize((500, 300)),
+            Image.effect_noise((500, 300), 60),
+        ],
+    )
+    img.paste(grad, (350, 250))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    serve(buf.getvalue())
+    out = tmp_path / "p.jpg"
+    assert research_engine.download_and_crop_image("https://a.example/logo-like.png", out) is False
+    assert not out.exists()

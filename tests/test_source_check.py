@@ -198,7 +198,7 @@ def test_japanese_legacy_charsets_are_decoded(monkeypatch, charset):
             return _Res()
 
     monkeypatch.setattr(research_engine.urllib.request, "build_opener", lambda *a: _Opener())
-    status, ctype, text, _images = research_engine._fetch_source_page("https://www.jalan.example/yad/kuchikomi/")
+    status, ctype, text, _images, _title = research_engine._fetch_source_page("https://www.jalan.example/yad/kuchikomi/")
     assert status == 200
     assert "レンブラントキャビン＆スパ新橋のクチコミ①" in text
 
@@ -278,7 +278,8 @@ def test_search_result_source_is_rejected_without_opening_it(pages):
 def test_source_page_og_images_are_read_with_the_page(monkeypatch):
     """出典確認でページを開いたときに代表画像も読む (写真のために開き直さない)"""
     html_bytes = (
-        '<html><head><meta property="og:image" content="/sauna/1889_large.jpg"></head>'
+        '<html><head><title>オアシスサウナ アスティル | サ活</title>'
+        '<meta property="og:image" content="/sauna/1889_large.jpg"></head>'
         "<body>オアシスサウナ アスティル</body></html>"
     ).encode()
 
@@ -307,15 +308,17 @@ def test_source_page_og_images_are_read_with_the_page(monkeypatch):
 
     monkeypatch.setattr(research_engine.urllib.request, "build_opener", lambda *a: _Opener())
     monkeypatch.setattr(research_engine, "is_public_http_url", lambda url: url.startswith("https://"))
-    *_, images = research_engine._fetch_source_page("https://img-site.example/saunas/1889/posts?page=2")
+    *_, images, title = research_engine._fetch_source_page("https://img-site.example/saunas/1889/posts?page=2")
     assert images == ["https://img-site.example/sauna/1889_large.jpg"]
+    assert title == "オアシスサウナ アスティル | サ活"
 
 
 def test_images_are_kept_only_for_sources_that_hold_up(pages):
     kept, gone = "https://sauna.example/astil", "https://sauna.example/other"
     pages["table"] = {
-        kept: (*page("オアシスサウナ アスティル"), ["https://sauna.example/a.jpg"]),
-        gone: (*page("ニャー助のホテルん"), ["https://sauna.example/b.jpg"]),
+        kept: (*page("オアシスサウナ アスティル"), ["https://sauna.example/a.jpg"], "オアシスサウナ アスティル"),
+        # 題名に施設名があっても、存在しないページとして外した出典の画像は使わない
+        gone: (404, "text/html", "", ["https://sauna.example/b.jpg"], "オアシスサウナ アスティル"),
     }
     spot = {"name": "オアシスサウナ アスティル", "reviews": ["本物", "別施設"], "review_sources": [kept, gone]}
     verify_review_sources([spot])
@@ -348,7 +351,7 @@ def test_cached_source_images_are_not_saved(monkeypatch, pages, tmp_path):
     import json
 
     src = "https://sauna.example/astil"
-    pages["table"] = {src: (*page("オアシスサウナ アスティル"), ["https://sauna.example/a.jpg"])}
+    pages["table"] = {src: (*page("オアシスサウナ アスティル"), ["https://sauna.example/a.jpg"], "アスティル")}
     body = json.dumps(
         {"spots": [{"name": "オアシスサウナ アスティル", "reviews": [{"text": "本物", "source_url": src}]}]},
         ensure_ascii=False,
@@ -364,3 +367,29 @@ def test_cached_source_images_are_not_saved(monkeypatch, pages, tmp_path):
         area="新橋", theme="サウナ", count=3, api_key="k", output_dir=tmp_path
     )
     assert "_source_images" not in data["spots"][0]
+
+
+def test_images_of_roundup_articles_are_not_used(pages):
+    """題名にその施設の名前が無いページ (まとめ記事など) の画像は、その施設の写真にしない。
+
+    実測: 「新橋駅サウナおすすめ4選」の見出し画像や、複数の施設を並べた画像が載っていた。
+    口コミの出典としては本文に施設名があるので残す。
+    """
+    src = "https://blog.example/shinbashi-sauna-review/"
+    pages["table"] = {src: (*page("… オールドルーキーサウナ銀座中央通り店は …"), ["https://blog.example/header.png"], "新橋駅サウナおすすめ4選")}
+    spot = {"name": "オールドルーキーサウナ銀座中央通り店", "reviews": ["声"], "review_sources": [src]}
+    verify_review_sources([spot])
+    assert spot["reviews"] == ["声"]
+    assert spot["_source_images"] == {}
+
+
+@pytest.mark.parametrize(
+    ("title", "ok"),
+    [
+        ("オールドルーキーサウナ銀座中央通り店のサ活（サウナ記録・口コミ感想）｜サウナイキタイ", True),
+        ("新橋駅サウナおすすめ4選", False),
+        ("", False),
+    ],
+)
+def test_title_names_facility(title, ok):
+    assert research_engine.title_names_facility("オールドルーキーサウナ銀座中央通り店", title) is ok
