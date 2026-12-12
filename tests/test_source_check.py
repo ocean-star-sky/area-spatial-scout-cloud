@@ -37,7 +37,8 @@ def test_facility_name_on_the_page_is_recognised(name, page_text):
 def test_another_facilitys_page_is_rejected():
     """楽天トラベルの出典が別のホテルのページだった実例"""
     ok, why = judge_review_source(
-        "レンブラントキャビン＆スパ新橋", page("ニャー助のホテルん【Vacation STAY提供】 クチコミ・感想・情報【楽天トラベル】")
+        "レンブラントキャビン＆スパ新橋",
+        page("ニャー助のホテルん【Vacation STAY提供】 クチコミ・感想・情報【楽天トラベル】"),
     )
     assert not ok and "別の施設" in why
 
@@ -99,8 +100,12 @@ def test_only_reviews_with_a_matching_or_unverifiable_page_are_kept(pages):
         "name": "オアシスサウナ アスティル",
         "reviews": ["一致", "別施設", "確認できない", "画像", "404", "存在しないドメイン"],
         "review_sources": [
-            "https://ok.example/astil", "https://other.example/hotel", "https://blocked.example/x",
-            "https://img.example/a.jpg", "https://gone.example/404", "https://www.niftyonsen.invalid/r",
+            "https://ok.example/astil",
+            "https://other.example/hotel",
+            "https://blocked.example/x",
+            "https://img.example/a.jpg",
+            "https://gone.example/404",
+            "https://www.niftyonsen.invalid/r",
         ],
     }
 
@@ -136,14 +141,26 @@ def test_research_drops_reviews_whose_source_does_not_hold_up(monkeypatch, pages
     import json
 
     pages["table"] = {"https://sauna.example/astil": page("オアシスサウナ アスティル")}
-    body = json.dumps({"spots": [{"name": "オアシスサウナ アスティル", "reviews": [
-        {"text": "本物", "source_url": "https://sauna.example/astil"},
-        {"text": "404 の出典", "source_url": "https://sauna.example/none"},
-    ]}]}, ensure_ascii=False)
+    body = json.dumps(
+        {
+            "spots": [
+                {
+                    "name": "オアシスサウナ アスティル",
+                    "reviews": [
+                        {"text": "本物", "source_url": "https://sauna.example/astil"},
+                        {"text": "404 の出典", "source_url": "https://sauna.example/none"},
+                    ],
+                }
+            ]
+        },
+        ensure_ascii=False,
+    )
     monkeypatch.setattr(research_engine, "ADDRESS_BACKFILL_ENABLED", False)
     monkeypatch.setattr(research_engine, "REVIEW_BACKFILL_ENABLED", False)
     monkeypatch.setattr(research_engine, "call_gemini", lambda *a, **k: {})
-    monkeypatch.setattr(research_engine, "_extract_text_and_sources", lambda _res: ("```json " + body + " ```", [], ["新橋 サウナ"]))
+    monkeypatch.setattr(
+        research_engine, "_extract_text_and_sources", lambda _res: ("```json " + body + " ```", [], ["新橋 サウナ"])
+    )
 
     data = research_engine.run_autonomous_research(area="新橋", theme="サウナ", count=3, api_key="k")
 
@@ -167,6 +184,9 @@ def test_japanese_legacy_charsets_are_decoded(monkeypatch, charset):
         def read(self, n):
             return html_bytes
 
+        def geturl(self):
+            return "https://www.jalan.example/yad/kuchikomi/"
+
         def __enter__(self):
             return self
 
@@ -178,7 +198,7 @@ def test_japanese_legacy_charsets_are_decoded(monkeypatch, charset):
             return _Res()
 
     monkeypatch.setattr(research_engine.urllib.request, "build_opener", lambda *a: _Opener())
-    status, ctype, text = research_engine._fetch_source_page("https://www.jalan.example/yad/kuchikomi/")
+    status, ctype, text, _images = research_engine._fetch_source_page("https://www.jalan.example/yad/kuchikomi/")
     assert status == 200
     assert "レンブラントキャビン＆スパ新橋のクチコミ①" in text
 
@@ -198,12 +218,19 @@ def test_short_soft_404_page_is_rejected(body):
 
 
 def test_short_page_without_gone_phrase_is_still_unverifiable():
-    assert judge_review_source("X施設", (200, "text/html", "Just a moment...")) == (True, "確認できない (本文が読めない)")
+    assert judge_review_source("X施設", (200, "text/html", "Just a moment...")) == (
+        True,
+        "確認できない (本文が読めない)",
+    )
 
 
 def test_dropped_sources_are_logged_with_their_url(pages, capsys):
     pages["table"] = {"https://other.example/hotel": page("ニャー助のホテルん")}
-    spot = {"name": "オアシスサウナ アスティル", "reviews": ["別施設"], "review_sources": ["https://other.example/hotel"]}
+    spot = {
+        "name": "オアシスサウナ アスティル",
+        "reviews": ["別施設"],
+        "review_sources": ["https://other.example/hotel"],
+    }
 
     verify_review_sources([spot])
 
@@ -245,3 +272,95 @@ def test_search_result_source_is_rejected_without_opening_it(pages):
 
     assert verify_review_sources([spot]) == 1
     assert spot["reviews"] == [] and pages["fetched"] == []
+
+
+# --------------------------------------------------------------------------- 出典ページの代表画像
+def test_source_page_og_images_are_read_with_the_page(monkeypatch):
+    """出典確認でページを開いたときに代表画像も読む (写真のために開き直さない)"""
+    html_bytes = (
+        '<html><head><meta property="og:image" content="/sauna/1889_large.jpg"></head>'
+        "<body>オアシスサウナ アスティル</body></html>"
+    ).encode()
+
+    class _Res:
+        status = 200
+        headers = __import__("email.message", fromlist=["Message"]).Message()
+
+        def __init__(self):
+            self.headers["Content-Type"] = "text/html; charset=utf-8"
+
+        def read(self, n):
+            return html_bytes
+
+        def geturl(self):
+            return "https://img-site.example/saunas/1889"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            return _Res()
+
+    monkeypatch.setattr(research_engine.urllib.request, "build_opener", lambda *a: _Opener())
+    monkeypatch.setattr(research_engine, "is_public_http_url", lambda url: url.startswith("https://"))
+    *_, images = research_engine._fetch_source_page("https://img-site.example/saunas/1889/posts?page=2")
+    assert images == ["https://img-site.example/sauna/1889_large.jpg"]
+
+
+def test_images_are_kept_only_for_sources_that_hold_up(pages):
+    kept, gone = "https://sauna.example/astil", "https://sauna.example/other"
+    pages["table"] = {
+        kept: (*page("オアシスサウナ アスティル"), ["https://sauna.example/a.jpg"]),
+        gone: (*page("ニャー助のホテルん"), ["https://sauna.example/b.jpg"]),
+    }
+    spot = {"name": "オアシスサウナ アスティル", "reviews": ["本物", "別施設"], "review_sources": [kept, gone]}
+    verify_review_sources([spot])
+    assert spot["_source_images"] == {kept: ["https://sauna.example/a.jpg"]}
+
+
+def test_photos_reuse_source_page_images_without_reopening(monkeypatch, tmp_path):
+    """口コミサイトは何度も開くと確認用ページしか返さなくなる。出典確認で読んだ画像を使う。"""
+    src = "https://sauna-site.example/saunas/1/posts?page=6"
+
+    def _must_not_open(url, inline=False):
+        raise AssertionError(f"出典確認で開いたページを開き直した: {url}")
+
+    monkeypatch.setattr(research_engine, "page_image_urls", _must_not_open)
+    monkeypatch.setattr(
+        research_engine, "download_and_crop_image", lambda url, path, **k: path.write_bytes(url.encode()) or True
+    )
+    spot = {
+        "name": "X",
+        "review_sources": [src],
+        "_source_images": {src: ["https://img.sauna-site.example/1_large.jpg"]},
+    }
+    photos = research_engine._photos_for_spot(spot, "s1", tmp_path)
+    assert [(p["source_url"], p["page_url"], p["photo_source"]) for p in photos] == [
+        ("https://img.sauna-site.example/1_large.jpg", src, "review_source")
+    ]
+
+
+def test_cached_source_images_are_not_saved(monkeypatch, pages, tmp_path):
+    import json
+
+    src = "https://sauna.example/astil"
+    pages["table"] = {src: (*page("オアシスサウナ アスティル"), ["https://sauna.example/a.jpg"])}
+    body = json.dumps(
+        {"spots": [{"name": "オアシスサウナ アスティル", "reviews": [{"text": "本物", "source_url": src}]}]},
+        ensure_ascii=False,
+    )
+    monkeypatch.setattr(research_engine, "ADDRESS_BACKFILL_ENABLED", False)
+    monkeypatch.setattr(research_engine, "REVIEW_BACKFILL_ENABLED", False)
+    monkeypatch.setattr(research_engine, "call_gemini", lambda *a, **k: {})
+    monkeypatch.setattr(
+        research_engine, "_extract_text_and_sources", lambda _res: ("```json " + body + " ```", [], ["新橋 サウナ"])
+    )
+    monkeypatch.setattr(research_engine, "attach_photos", lambda data, out: 0)
+    data = research_engine.run_autonomous_research(
+        area="新橋", theme="サウナ", count=3, api_key="k", output_dir=tmp_path
+    )
+    assert "_source_images" not in data["spots"][0]

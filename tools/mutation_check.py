@@ -403,8 +403,8 @@ MUTATIONS = [
     (
         "公式サイトの OGP 画像を使わない (写真ゼロの状態へ巻き戻し)",
         "research_engine.py",
-        '        for url in page_image_urls(page, inline=(origin == "official")):',
-        "        for url in []:",
+        '            found = page_image_urls(page, inline=(origin == "official"))',
+        "            found = []",
         "tests/test_research_engine.py::test_og_image_is_used_when_the_response_has_no_photo_urls",
     ),
     (
@@ -715,6 +715,48 @@ MUTATIONS = [
         '                    "page_url": page if page.startswith(("http://", "https://")) else "",',
         '                    "page_url": page,',
         "tests/test_reports_api.py::test_photos_carry_their_source_page_and_origin",
+    ),
+    (
+        "確かめられないページも公式サイトにする",
+        "research_engine.py",
+        '        return url if ok and why == "施設名を確認" else ""',
+        '        return url if ok else ""',
+        "tests/test_official_url.py::test_candidate_is_adopted_only_when_the_page_names_the_facility",
+    ),
+    (
+        "口コミサイト・予約サイトも公式サイトにする",
+        "research_engine.py",
+        "        if is_search_result_url(url) or not is_official_site_candidate(url) or not is_public_http_url(url):",
+        "        if is_search_result_url(url) or not is_public_http_url(url):",
+        "tests/test_official_url.py::test_review_and_booking_sites_are_not_taken_as_official",
+    ),
+    (
+        "既にある公式サイトを補完で差し替える",
+        "research_engine.py",
+        '            if official.startswith(("http://", "https://")) and not (spot.get("url") or "").strip():',
+        '            if official.startswith(("http://", "https://")):',
+        "tests/test_official_url.py::test_backfill_keeps_a_candidate_only_for_spots_without_a_url",
+    ),
+    (
+        "出典確認で読んだ画像を使わず、口コミサイトを開き直す",
+        "research_engine.py",
+        '        if origin == "review_source" and page in cached:',
+        "        if False:",
+        "tests/test_source_check.py::test_photos_reuse_source_page_images_without_reopening",
+    ),
+    (
+        "外した出典ページの画像も写真の候補にする",
+        "research_engine.py",
+        "            u: list(pages[u][3]) for u in kept_sources if isinstance(pages.get(u), tuple) and len(pages[u]) > 3",
+        "            u: list(pages[u][3]) for u in urls if isinstance(pages.get(u), tuple) and len(pages[u]) > 3",
+        "tests/test_source_check.py::test_images_are_kept_only_for_sources_that_hold_up",
+    ),
+    (
+        "写真用に控えた画像 URL を保存データに残す",
+        "research_engine.py",
+        '        s.pop("_source_images", None)\n',
+        "",
+        "tests/test_source_check.py::test_cached_source_images_are_not_saved",
     ),
 ]
 
