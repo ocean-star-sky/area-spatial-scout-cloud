@@ -159,8 +159,8 @@ MUTATIONS = [
     (
         "距離判定を素通しにする (別エリア混入の復活)",
         "research_engine.py",
-        "        if distance <= radius_km:",
-        "        if True:",
+        '        if distance <= radius_km:\n            s["lat"], s["lon"] = coord\n            s["area_match"] = "proximity"',
+        '        if True:\n            s["lat"], s["lon"] = coord\n            s["area_match"] = "proximity"',
         "tests/test_area_match.py::test_far_away_spots_are_excluded",
     ),
     (
@@ -180,8 +180,8 @@ MUTATIONS = [
     (
         "エリア名だけを基準座標に使う (全国の同名地点を掴む)",
         "research_engine.py",
-        "    anchors: list[tuple[float, float]] = []",
-        "    anchors: list[tuple[float, float]] = [c for c in [geocode_address(area)] if c]",
+        "    anchors: list[tuple[dict, list[tuple[float, float]]]] = []",
+        "    anchors: list[tuple[dict, list[tuple[float, float]]]] = [({}, c) for c in [geocode_candidates(area)] if c]",
         "tests/test_area_match.py::test_area_name_alone_is_never_geocoded",
     ),
     (
@@ -582,6 +582,62 @@ MUTATIONS = [
         '    return isinstance(url, str) and url.startswith(("http://", "https://"))',
         "    return isinstance(url, str)",
         "tests/test_exports.py::test_non_http_urls_are_dropped_from_exports",
+    ),
+    (
+        "基準の住所で検索結果の先頭候補をそのまま使う (宮城県の新橋を掴む)",
+        "research_engine.py",
+        "            coord, distance = _nearest(cands, seed)",
+        "            coord, distance = cands[0], haversine_km(seed, cands[0])",
+        "tests/test_area_match.py::test_prefectureless_anchor_does_not_shift_the_reference",
+    ),
+    (
+        "基準を多数決で決めず、最初の住所の先頭候補にする",
+        "research_engine.py",
+        "            if score > seed_score:",
+        "            if seed is None:",
+        "tests/test_area_match.py::test_prefectureless_anchor_does_not_shift_the_reference",
+    ),
+    (
+        "同名の別地点しか無い住所にも位置を付ける",
+        "research_engine.py",
+        '                s["position_unconfirmed"] = True',
+        '                s["lat"], s["lon"] = coord',
+        "tests/test_area_match.py::test_anchor_with_only_far_candidates_is_kept_without_a_position",
+    ),
+    (
+        "周辺スポットの判定で先頭候補だけを見る",
+        "research_engine.py",
+        "        coord, distance = _nearest(geocode_candidates(addr) if addr else [], ref)",
+        "        coord, distance = _nearest((geocode_candidates(addr) if addr else [])[:1], ref)",
+        "tests/test_area_match.py::test_ambiguous_nearby_address_uses_the_candidate_near_the_area",
+    ),
+    (
+        "市区町村の代表点を施設の位置として使う",
+        "geocoding.py",
+        "        if is_coarse_match(title) or coord in found:",
+        "        if coord in found:",
+        "tests/test_geocoding.py::test_municipality_fallback_is_not_used_as_a_position",
+    ),
+    (
+        "地図で位置未確定の住所を引き直す",
+        "report_engine.py",
+        'geo = geocode_address(addr) if addr and not s.get("position_unconfirmed") else None',
+        "geo = geocode_address(addr) if addr else None",
+        "tests/test_report_engine.py::test_map_does_not_regeocode_positions_the_area_check_rejected",
+    ),
+    (
+        "地図の縮尺を下げない (遠いスポットが地図の外に出る)",
+        "report_engine.py",
+        "        if fits or zoom <= MAP_MIN_ZOOM:",
+        "        if True:",
+        "tests/test_report_engine.py::test_map_zooms_out_to_cover_spots_far_apart",
+    ),
+    (
+        "地図キャンバスの上限を撤去 (メモリ不足の再発)",
+        "report_engine.py",
+        "    tile_x_end = min(tile_x_end, tile_x_start + MAP_MAX_TILES - 1)",
+        "    tile_x_end = tile_x_end",
+        "tests/test_report_engine.py::test_map_canvas_has_a_hard_size_limit",
     ),
 ]
 

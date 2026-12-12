@@ -242,6 +242,12 @@ def add_callout_box(doc, text: str, title: str = None, border_color_hex=COLOR_PR
     p_after.paragraph_format.space_after = Pt(1)
 
 
+# 地図タイルの縮尺と枚数の上限 (256px タイル 6x6 = 1536px 四方, 約 7 MB)
+MAP_MAX_ZOOM = 15
+MAP_MIN_ZOOM = 5
+MAP_MAX_TILES = 6
+
+
 def deg2num(lat_deg, lon_deg, zoom):
     lat_rad = math.radians(lat_deg)
     n = 2.0 ** zoom
@@ -265,7 +271,9 @@ def generate_spots_map_image(spots: list[dict], output_path: Path, area: str = "
 
         if lat is None or lon is None:
             addr = s.get("address", "")
-            geo = geocode_address(addr) if addr else None
+            # エリア照合で「同名の別地点しか見つからない」と分かった住所は引き直さない
+            # (引き直すと先頭候補 = 別の県の位置に実在の店名を描くことになる)
+            geo = geocode_address(addr) if addr and not s.get("position_unconfirmed") else None
             if not geo:
                 s["geocoded"] = False
                 print(f"[Map] 住所を解決できないため地図から除外: {s.get('name', '?')} ({addr or '住所なし'})")
@@ -290,22 +298,29 @@ def generate_spots_map_image(spots: list[dict], output_path: Path, area: str = "
     min_lat, max_lat = min(lats), max(lats)
     min_lon, max_lon = min(lons), max(lons)
 
-    zoom = 15
     pad_lat = max(0.005, (max_lat - min_lat) * 0.4)
     pad_lon = max(0.007, (max_lon - min_lon) * 0.4)
-    
-    x0, y0 = deg2num(max_lat + pad_lat, min_lon - pad_lon, zoom)
-    x1, y1 = deg2num(min_lat - pad_lat, max_lon + pad_lon, zoom)
 
-    tile_x_start, tile_x_end = int(math.floor(min(x0, x1))), int(math.floor(max(x0, x1)))
-    tile_y_start, tile_y_end = int(math.floor(min(y0, y1))), int(math.floor(max(y0, y1)))
-
-    if (tile_x_end - tile_x_start + 1) > 6 or (tile_y_end - tile_y_start + 1) > 6:
-        zoom = 14
+    # 縦横とも MAP_MAX_TILES 枚に収まるまで縮尺を下げる。上限が無いと、遠く離れた
+    # スポットが 1 件混ざるだけで数十億画素のキャンバスを確保してメモリが尽きる
+    # (実際に東京〜宮城に広がった地図で 2 GiB のコンテナが落ちた)。
+    zoom = MAP_MAX_ZOOM
+    while True:
         x0, y0 = deg2num(max_lat + pad_lat, min_lon - pad_lon, zoom)
         x1, y1 = deg2num(min_lat - pad_lat, max_lon + pad_lon, zoom)
-        tile_x_start, tile_x_end = int(math.floor(min(x0, x1))), int(math.floor(max(x0, x1)))
-        tile_y_start, tile_y_end = int(math.floor(min(y0, y1))), int(math.floor(max(y0, y1)))
+        last = 2**zoom - 1
+        tile_x_start = min(max(int(math.floor(min(x0, x1))), 0), last)
+        tile_x_end = min(max(int(math.floor(max(x0, x1))), 0), last)
+        tile_y_start = min(max(int(math.floor(min(y0, y1))), 0), last)
+        tile_y_end = min(max(int(math.floor(max(y0, y1))), 0), last)
+        fits = (tile_x_end - tile_x_start + 1) <= MAP_MAX_TILES and (tile_y_end - tile_y_start + 1) <= MAP_MAX_TILES
+        if fits or zoom <= MAP_MIN_ZOOM:
+            break
+        zoom -= 1
+    if zoom < MAP_MAX_ZOOM - 1:
+        print(f"[Map] スポットが広い範囲に散らばっているため縮尺を {zoom} まで下げました")
+    tile_x_end = min(tile_x_end, tile_x_start + MAP_MAX_TILES - 1)
+    tile_y_end = min(tile_y_end, tile_y_start + MAP_MAX_TILES - 1)
 
     num_tiles_x = max(1, tile_x_end - tile_x_start + 1)
     num_tiles_y = max(1, tile_y_end - tile_y_start + 1)

@@ -74,6 +74,75 @@ def test_map_includes_only_geocoded_spots(tmp_path, monkeypatch):
     assert [s.get("geocoded") for s in data["spots"]] == [True, False]
 
 
+def _spy_canvas_and_tiles(monkeypatch):
+    from PIL import Image
+
+    sizes, tiles = [], []
+    real_new = Image.new
+
+    def _new(mode, size, *args, **kwargs):
+        sizes.append(size)
+        return real_new(mode, size, *args, **kwargs)
+
+    def _urlopen(req, *args, **kwargs):
+        z, x, y = req.full_url.rsplit("/", 3)[1:]
+        tiles.append((int(z), int(x), int(y.split(".")[0])))
+        raise OSError("network disabled in tests")
+
+    monkeypatch.setattr(report_engine.Image, "new", _new)
+    monkeypatch.setattr(report_engine.urllib.request, "urlopen", _urlopen)
+    limit = report_engine.MAP_MAX_TILES * 256
+    return lambda: [s for s in sizes if s[0] % 256 == 0 and s[1] % 256 == 0], tiles, limit
+
+
+def test_map_zooms_out_to_cover_spots_far_apart(tmp_path, monkeypatch):
+    """遠く離れたスポットが混ざっても、地図は一定の大きさで全スポットを収めること。
+
+    修正前は縮尺を 14 までしか下げず、東京と宮城にまたがる地図で数十億画素の
+    キャンバスを確保しようとして 2 GiB のコンテナがメモリ不足で落ちた。
+    """
+    canvases, tiles, limit = _spy_canvas_and_tiles(monkeypatch)
+    spots = [
+        {"name": "新橋", "lat": 35.666, "lon": 139.756},
+        {"name": "宮城", "lat": 38.438, "lon": 141.290},
+    ]
+    out = report_engine.generate_spots_map_image(spots, tmp_path / "map.jpg")
+    assert out is not None and out.exists()
+    assert canvases() and all(w <= limit and h <= limit for w, h in canvases())
+    zoom = tiles[0][0]
+    requested = {(x, y) for _, x, y in tiles}
+    for s in spots:
+        x, y = report_engine.deg2num(s["lat"], s["lon"], zoom)
+        assert (int(x), int(y)) in requested, f"{s['name']} が地図の外にある"
+
+
+def test_map_canvas_has_a_hard_size_limit(tmp_path, monkeypatch):
+    """最小縮尺でも収まらない広がりでも、キャンバスは上限を超えない"""
+    canvases, _, limit = _spy_canvas_and_tiles(monkeypatch)
+    spots = [{"name": "北", "lat": 60.0, "lon": -150.0}, {"name": "南", "lat": -40.0, "lon": 170.0}]
+    report_engine.generate_spots_map_image(spots, tmp_path / "map.jpg")
+    assert canvases() and all(w <= limit and h <= limit for w, h in canvases())
+
+
+def test_map_does_not_regeocode_positions_the_area_check_rejected(tmp_path, monkeypatch):
+    """エリア照合で同名の別地点しか無いと分かった住所を、地図で引き直して描かないこと"""
+    asked = []
+
+    def _geocode(addr):
+        asked.append(addr)
+        return (38.438686, 141.290115)  # 宮城県 (先頭候補)
+
+    monkeypatch.setattr(report_engine, "geocode_address", _geocode)
+    spots = [
+        {"name": "新橋", "lat": 35.666, "lon": 139.756},
+        {"name": "同名の別地点のみ", "address": "新橋9-9-9", "position_unconfirmed": True},
+    ]
+    report_engine.generate_spots_map_image(spots, tmp_path / "map.jpg")
+    assert asked == []
+    assert spots[1]["geocoded"] is False
+    assert "lat" not in spots[1]
+
+
 @pytest.mark.parametrize(
     ("raw", "must_not_contain"),
     [("../../pwned", ".."), ("a/b", "/"), ("x\\y", "\\"), ("con:1", ":")],

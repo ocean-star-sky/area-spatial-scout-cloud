@@ -26,7 +26,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from geocoding import geocode_address, haversine_km
+from geocoding import geocode_candidates, haversine_km
 
 # Gemini の無料枠は「モデル単位の 1 日あたりリクエスト数」で切られる
 # (実測: 429 GenerateRequestsPerDayPerProjectPerModel-FreeTier)。
@@ -1013,6 +1013,16 @@ def _area_tokens(area: str) -> list[str]:
     return [t for t in tokens if t]
 
 
+def _nearest(cands: list[tuple[float, float]], ref: tuple[float, float]) -> tuple[tuple[float, float] | None, float]:
+    """候補のうち基準に最も近いものと、その距離"""
+    best, best_d = None, float("inf")
+    for c in cands:
+        d = haversine_km(ref, c)
+        if d < best_d:
+            best, best_d = c, d
+    return best, best_d
+
+
 def verify_area_match(
     spots: list[dict],
     area: str,
@@ -1022,7 +1032,13 @@ def verify_area_match(
 
     基準座標の求め方に注意: 「新橋」のような地名だけを国土地理院へ渡すと、全国の
     同名地点の先頭 (実測では宮城県) が返るため基準に使えない。そこで
-    「住所にエリア名を含むスポット」を先に確定させ、その重心を基準座標とする。
+    「住所にエリア名を含むスポット」を先に確定させ、その位置を基準座標とする。
+
+    もう一つの落とし穴: 都道府県の無い住所 (「新橋2-15-5」) も全国の同名地点が返り、
+    先頭は宮城県石巻市だった。これを 4 件の重心に混ぜると基準が約 84 km ずれ、
+    本当に新橋にある施設が「別エリア」として落ち、地図も東京〜宮城に広がった。
+    そのため住所ごとに候補をすべて取り、「多くの住所の候補が集まる地点」を基準にし、
+    各住所は基準に最も近い候補を採る。基準から離れた候補しか無い住所は位置を使わない。
 
     判定は 3 通り:
       - address にエリア名を含む            -> 一致 (method="address")
@@ -1032,19 +1048,39 @@ def verify_area_match(
     基準座標を 1 件も確定できない場合は、除外の根拠が無いため誰も落とさない。
     """
     tokens = _area_tokens(area)
-    anchors: list[tuple[float, float]] = []
+    anchors: list[tuple[dict, list[tuple[float, float]]]] = []
 
-    # 第1段: 住所にエリア名を含むものを基準として確定する
+    # 第1段: 住所にエリア名を含むものを基準の候補にする
     for s in spots:
         addr = (s.get("address") or "").strip()
         if addr and any(t in addr for t in tokens):
             s["area_match"] = "address"
-            coord = geocode_address(addr)
-            if coord:
-                s["lat"], s["lon"] = coord
-                anchors.append(coord)
+            cands = geocode_candidates(addr)
+            if cands:
+                anchors.append((s, cands))
 
-    if not anchors:
+    # 最も多くの住所の候補が radius_km 以内に集まる地点を探す (同数なら検索結果の上位を優先)
+    seed: tuple[float, float] | None = None
+    seed_score = 0
+    for _, cands in anchors:
+        for c in cands:
+            score = sum(1 for _, other in anchors if _nearest(other, c)[1] <= radius_km)
+            if score > seed_score:
+                seed, seed_score = c, score
+
+    points: list[tuple[float, float]] = []
+    if seed is not None:
+        for s, cands in anchors:
+            coord, distance = _nearest(cands, seed)
+            if distance <= radius_km:
+                s["lat"], s["lon"] = coord
+                points.append(coord)
+            else:
+                # 住所にエリア名はあるが、同名の別の土地しか見つからない。残すが地図には載せない
+                s["position_unconfirmed"] = True
+                print(f"[Area Filter] 位置を確定できない住所 (同名の別地点のみ): {s.get('name', '?')} ({s.get('address', '')[:24]})")
+
+    if not points:
         # 基準が作れない = 遠い近いを判断する根拠が無い。憶測で落とさない。
         for s in spots:
             s.setdefault("area_match", "unverified")
@@ -1052,8 +1088,8 @@ def verify_area_match(
         return spots, []
 
     ref = (
-        sum(c[0] for c in anchors) / len(anchors),
-        sum(c[1] for c in anchors) / len(anchors),
+        sum(c[0] for c in points) / len(points),
+        sum(c[1] for c in points) / len(points),
     )
 
     kept: list[dict] = []
@@ -1064,13 +1100,12 @@ def verify_area_match(
             continue
 
         addr = (s.get("address") or "").strip()
-        coord = geocode_address(addr) if addr else None
+        coord, distance = _nearest(geocode_candidates(addr) if addr else [], ref)
         if not coord:
             s["area_match"] = "unverified"
             kept.append(s)
             continue
 
-        distance = haversine_km(ref, coord)
         s["distance_km"] = round(distance, 2)
         if distance <= radius_km:
             s["lat"], s["lon"] = coord
