@@ -44,6 +44,7 @@
     route: '<circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H15a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h6.5"/>',
     quote: '<path d="M4 5h16v11H10l-4 4v-4H4z"/><path d="M8 9h8"/><path d="M8 12h5"/>',
     close: '<path d="M6 6l12 12"/><path d="M18 6 6 18"/>',
+    photo: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-8 8"/>',
     out: '<path d="M14 5h5v5"/><path d="m19 5-8 8"/><path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/>',
   };
 
@@ -812,6 +813,8 @@
 
     const ui = { filter: 'all', sort: 'rank', q: '', active: null };
     const reviewTotal = spots.reduce((n, s) => n + sourcedReviews(s).length, 0);
+    const photosOf = (s) => (Array.isArray(s.photos) ? s.photos : []);
+    const photoTotal = spots.reduce((n, s) => n + photosOf(s).length, 0);
     const absolute = (path) => new URL(path, location.origin).href;
 
     // ---- 見出しと操作
@@ -874,6 +877,7 @@
     if (job.spots_count < job.requested_count) fact(`確認できたのは ${job.spots_count}/${job.requested_count} 件`, 'warn');
     fact(`地図に掲載 ${job.mapped_count}/${job.spots_count}`, job.mapped_count === job.spots_count ? 'ok' : '');
     if (reviewTotal) fact(`口コミ ${reviewTotal}件（出典つき）`);
+    if (photoTotal) fact(`写真 ${photoTotal}枚（${spots.filter((s) => photosOf(s).length).length}施設）`);
     if (job.sources_count) fact(`出典 ${job.sources_count}件`);
     if (job.area_excluded_count) fact(`エリア外 ${job.area_excluded_count}件を除外`);
     if (job.area_unverified_count) fact(`エリア未確認 ${job.area_unverified_count}件`, 'warn');
@@ -936,9 +940,12 @@
         facts2,
         missing.length ? h('p', { class: 'unverified', text: `未確認: ${missing.join('・')}（検索で確認できなかった項目は空欄のままにしています）` }) : null,
         (spot.key_topics || []).length ? h('div', { class: 'tags' }, spot.key_topics.map((t) => h('span', { text: t }))) : null,
-        (spot.photos || []).length ? [
-          h('img', { class: 'spot-photo', src: spot.photos[0].url, alt: `${spot.name} の写真`, loading: 'lazy', decoding: 'async' }),
-          h('div', { class: 'caption', text: spot.photos[0].caption })] : null,
+        photosOf(spot).length ? h('div', { class: 'photo-strip' },
+          h('button', { class: 'photo-btn', type: 'button', title: '写真と掲載ページを確かめる',
+            'aria-label': `${spot.name} の写真 ${photosOf(spot).length}枚と掲載ページを見る`, onclick: () => openPhotos(spot.sid) },
+            h('img', { class: 'spot-photo', src: photosOf(spot)[0].url, alt: `${spot.name} の写真`, loading: 'lazy', decoding: 'async' }),
+            h('span', { class: 'photo-count' }, icon('photo'), photosOf(spot).length > 1 ? `${photosOf(spot).length}枚` : '1枚')),
+          h('div', { class: 'caption' }, photoSource(photosOf(spot)[0]))) : null,
         reviews.length ? h('div', { class: 'rv-preview' },
           h('div', { class: 'rv-preview-head' }, icon('quote'), h('b', { text: `口コミ ${reviews.length}件` }), h('span', { class: 'small muted', text: '要約・出典つき' })),
           h('ul', null, reviews.slice(0, REVIEW_PREVIEW).map((r) => h('li', { text: r.text }))),
@@ -966,6 +973,80 @@
 
     // ---- 口コミ一覧 (施設ごと / 全施設をまとめて、出典つきで読む)
     const hostOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch (e) { return ''; } };
+
+    // ---- 写真 (どこから取った画像かを必ず添え、掲載ページを開いて確かめられるようにする)
+    const PHOTO_ORIGIN = { official: '公式サイトの画像', review_source: '口コミの出典ページの画像', search: '検索で見つかった画像' };
+    function photoSource(p) {
+      const page = isHttp(p.page_url) ? p.page_url : (isHttp(p.image_url) ? p.image_url : '');
+      return [h('span', { text: PHOTO_ORIGIN[p.origin] || '出典' }),
+        page ? [' ・ ', ext(page, `${hostOf(page) || 'ページ'} で確かめる`, '', 'out')] : null];
+    }
+
+    function openPhotos(startSid) {
+      const view = { sid: startSid || 'all' };
+      const withPhotos = spots.filter((s) => photosOf(s).length);
+      const body = h('div', { class: 'rv-body' });
+      const countEl = h('span', { class: 'small muted', role: 'status' });
+      const picker = h('select', { 'aria-label': '施設を選ぶ' },
+        h('option', { value: 'all', text: `写真のある施設すべて（${photoTotal}枚）` }),
+        spots.map((s) => h('option', { value: s.sid, text: `${s.rank}. ${s.name}（${photosOf(s).length}枚）` })));
+      picker.value = view.sid;
+      const dialog = h('dialog', { class: 'reviews-dialog photos-dialog', 'aria-labelledby': 'phTitle' },
+        h('div', { class: 'rv-head' },
+          h('h2', { id: 'phTitle', text: '写真一覧' }),
+          h('button', { class: 'icon-btn', type: 'button', 'aria-label': '閉じる', onclick: () => dialog.close() }, icon('close'))),
+        h('div', { class: 'rv-tools' }, picker, countEl),
+        body,
+        h('p', { class: 'rv-note small muted', text: '写真は調査時に、施設の公式サイトと口コミの出典ページから自動で集めたものです（1 施設 3 枚まで）。口コミの出典ページの画像は、別の施設や古い写真のことがあります。「掲載ページ」を開いて確かめてください。' }));
+
+      const showSpot = (sid) => {
+        dialog.close();
+        if (!cardOf.has(sid)) {
+          ui.filter = 'all'; ui.q = ''; inSearch.value = '';
+          drawFilters(); drawList();
+        }
+        focusSpot(sid, { pan: true, scroll: true });
+      };
+
+      const draw = () => {
+        const pool = view.sid === 'all' ? withPhotos : spots.filter((s) => s.sid === view.sid);
+        let shown = 0;
+        const groups = pool.map((s) => {
+          const list = photosOf(s);
+          shown += list.length;
+          return h('section', { class: 'rv-group' },
+            h('div', { class: 'rv-spot' },
+              h('span', { class: 'no', text: String(s.rank), 'aria-hidden': 'true' }),
+              h('div', { class: 'grow' },
+                h('b', { text: s.name }),
+                h('div', { class: 'small muted', text: [s.category, `写真 ${list.length}枚`].filter(Boolean).join(' ・ ') })),
+              h('button', { class: 'btn sm', type: 'button', onclick: () => showSpot(s.sid) }, 'カードを見る'),
+              ext(s.url, '公式サイト', 'btn sm', 'out')),
+            list.length
+              ? h('div', { class: 'ph-grid' }, list.map((p, i) => h('figure', null,
+                  h('a', { href: p.url, target: '_blank', rel: 'noopener noreferrer', title: '大きな画像を開く' },
+                    h('img', { src: p.url, alt: `${s.name} の写真 ${i + 1}`, loading: 'lazy', decoding: 'async' })),
+                  h('figcaption', { class: 'small' },
+                    h('div', { text: PHOTO_ORIGIN[p.origin] || '出典' }),
+                    h('div', { class: 'ph-links' },
+                      ext(p.page_url, `掲載ページ: ${hostOf(p.page_url)}`, '', 'out'),
+                      ext(p.image_url, '元の画像', '', 'out'))))))
+              : h('p', { class: 'small muted', text: '写真は見つかりませんでした（公式サイトの URL が分からない、サイトに使える写真がない、またはサイトが自動での取得を断っているため）。' }));
+        });
+        body.replaceChildren(...(groups.length ? groups : [h('div', { class: 'empty', style: 'margin:16px 0' },
+          h('strong', { text: 'このレポートには写真がありません' }),
+          h('p', { text: '調査時に、公式サイトや口コミの出典ページから使える写真が見つかりませんでした。' }))]));
+        countEl.textContent = `${shown}枚`;
+        body.scrollTop = 0;
+      };
+
+      picker.addEventListener('change', () => { view.sid = picker.value; draw(); });
+      dialog.addEventListener('close', () => dialog.remove());
+      dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
+      draw();
+      document.body.append(dialog);
+      dialog.showModal();
+    }
 
     function openReviews(startSid) {
       const view = { sid: startSid || 'all', q: '' };
@@ -1045,6 +1126,7 @@
         if (ui.filter === 'fav' && !noteOf(s.sid).fav) return false;
         if (ui.filter === 'mapped' && s.lat === null) return false;
         if (ui.filter === 'reviews' && !sourcedReviews(s).length) return false;
+        if (ui.filter === 'photos' && !photosOf(s).length) return false;
         if (!tokens.length) return true;
         return hit(fold([s.name, s.category, s.address, s.nearest_station, s.pricing, s.hours, (s.key_topics || []).join(' '), noteOf(s.sid).memo].join(' ')), tokens);
       });
@@ -1090,7 +1172,7 @@
       if (card && scroll) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
 
-    const filterDefs = [['all', 'すべて'], ['fav', '★ お気に入り'], ['mapped', '地図あり'], ['reviews', '声あり']].filter(([key]) => key !== 'fav' || canEdit);
+    const filterDefs = [['all', 'すべて'], ['fav', '★ お気に入り'], ['mapped', '地図あり'], ['reviews', '声あり'], ['photos', '写真あり']].filter(([key]) => key !== 'fav' || canEdit);
     const filterBox = h('div', { class: 'chips', role: 'group', 'aria-label': '絞り込み' });
     const drawFilters = () => filterBox.replaceChildren(...filterDefs.map(([key, label]) => h('button', {
       class: 'chip', type: 'button', 'aria-pressed': String(ui.filter === key), text: label,
@@ -1165,7 +1247,7 @@
         canEdit ? h('a', { class: 'back', href: '/history', 'data-link': true }, icon('back'), '履歴') : h('span', { class: 'small muted', text: '共有されたレポート（閲覧のみ）' }),
         h('h1', { class: 'title report-title' }, meta.area, h('span', { class: 'x', text: '×' }), meta.theme),
         facts,
-        h('div', { class: 'report-actions' }, reviewTotal ? h('button', { class: 'btn sm', type: 'button', title: '全施設の口コミを出典つきでまとめて読みます', onclick: () => openReviews() }, icon('quote'), `口コミ一覧（${reviewTotal}件）`) : null, canEdit ? pinBtn : null, canEdit ? shareBtn : null, textBtn, canEdit ? redoBtn : null, canEdit ? deleteBtn : null)),
+        h('div', { class: 'report-actions' }, reviewTotal ? h('button', { class: 'btn sm', type: 'button', title: '全施設の口コミを出典つきでまとめて読みます', onclick: () => openReviews() }, icon('quote'), `口コミ一覧（${reviewTotal}件）`) : null, photoTotal ? h('button', { class: 'btn sm', type: 'button', title: '全施設の写真を、取得元のページと一緒に確かめます', onclick: () => openPhotos() }, icon('photo'), `写真一覧（${photoTotal}枚）`) : null, canEdit ? pinBtn : null, canEdit ? shareBtn : null, textBtn, canEdit ? redoBtn : null, canEdit ? deleteBtn : null)),
       overview,
       h('div', { class: 'report-layout' }, mappable.length ? mapWrap : null, listColumn),
       rest));

@@ -239,6 +239,19 @@ mark { background: color-mix(in srgb, var(--pin) 22%, transparent); color: inher
 .tags span { font-size: 12px; border: 1px solid var(--line); border-radius: 999px; padding: 0 9px; color: var(--muted); }
 .spot-photo { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; border-radius: 10px; margin-top: 12px; display: block; background: var(--sunken); }
 .caption { font-size: 11px; color: var(--muted); }
+.photo-strip .caption { margin-top: 4px; font-size: 12px; }
+.photo-strip .caption a { color: inherit; text-decoration: underline; }
+.photo-btn { position: relative; display: block; width: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; border-radius: 10px; }
+.photo-btn:focus-visible { outline: 2px solid var(--pin); outline-offset: 2px; }
+.photo-count { position: absolute; right: 8px; bottom: 8px; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 999px; background: rgba(0, 0, 0, .62); color: #fff; font-size: 12px; font-weight: 600; }
+.photo-count .icon { width: 14px; height: 14px; }
+.ph-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 14px; margin-top: 12px; }
+.ph-grid figure { margin: 0; }
+.ph-grid img { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; border-radius: 10px; display: block; background: var(--sunken); }
+.ph-grid figcaption { margin-top: 6px; line-height: 1.5; }
+.ph-links { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.ph-links a { display: inline-flex; align-items: center; gap: 3px; }
+.ph-links .icon { width: 13px; height: 13px; }
 details.fold { margin-top: 10px; font-size: 14px; }
 details.fold > summary { cursor: pointer; color: var(--sea); font-weight: 600; font-size: 13.5px; }
 details.fold ul { margin: 6px 0 0; padding-left: 1.2em; }

@@ -22,6 +22,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 from PIL import Image
@@ -46,7 +47,21 @@ DEFAULT_MODELS = _models_from_env()
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 REQUEST_TIMEOUT = 60.0
 MAX_OUTPUT_TOKENS = 8192
-PHOTOS_PER_SPOT = 2
+PHOTOS_PER_SPOT = int(os.environ.get("PHOTOS_PER_SPOT", "3"))
+# 写真を探すために 1 施設で開くページ数 (公式サイト + 口コミの出典ページ) と、画像の取得を試す回数
+PHOTO_PAGE_LIMIT = 4
+PHOTO_TRY_LIMIT = 6
+# 公式サイトのページ本文から拾う <img> の数
+PHOTO_INLINE_LIMIT = 8
+# これより小さい画像はアイコン・ロゴ・サムネイルとみなして使わない
+PHOTO_MIN_WIDTH, PHOTO_MIN_HEIGHT = 400, 250
+PHOTO_MAX_BYTES = 15 * 1024 * 1024
+# 64x64 に縮めて各色を 16 段階に丸めたときの色数。これ未満は文字だけのバナーやロゴの図柄とみなす
+# (実測: 施設の写真 230〜610 色 / 予約バナー 59 色 / ロゴ 15 色)
+PHOTO_MIN_COLORS = 100
+# 白 (ほぼ白) の画素がこの割合以上なら、白地のロゴや案内画像とみなす
+# (実測: 施設の写真 0〜26% / 白地のロゴ 55%)
+PHOTO_MAX_WHITE = 0.45
 # 写真は施設ごとに別サイトから取るので並列にできる。直列だと 1 件 5 秒のタイムアウトが
 # 件数ぶん積み上がり、調査全体の待ち時間の大半を占めることがある。
 PHOTO_WORKERS = int(os.environ.get("PHOTO_WORKERS", "6"))
@@ -263,10 +278,37 @@ def _name_keys(name: str) -> list[str]:
     return list(dict.fromkeys(keys))
 
 
-def _fetch_source_page(url: str) -> tuple[int, str, str]:
-    """出典ページを取得し (ステータス, Content-Type, 本文テキスト) を返す。通信の失敗は 0。
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+
+
+def _page_title(doc: str) -> str:
+    """ページの <title> と og:title (写真をその施設のものとみなしてよいかの判断に使う)"""
+    parts = []
+    m = _TITLE_RE.search(doc)
+    if m:
+        parts.append(html.unescape(_TAG_RE.sub(" ", m.group(1))).strip())
+    for tag in _META_TAG_RE.finditer(doc):
+        key = _META_KEY_RE.search(tag.group(0))
+        if key and key.group(1).lower() == "og:title":
+            val = _META_CONTENT_RE.search(tag.group(0))
+            if val:
+                parts.append(html.unescape(val.group(1)).strip())
+            break
+    return " ".join(p for p in parts if p)[:300]
+
+
+def title_names_facility(name: str, title: str) -> bool:
+    """ページの題名にその施設の名前が入っているか"""
+    folded = _name_fold(title or "")
+    return bool(folded) and any(key in folded for key in _name_keys(name))
+
+
+def _fetch_source_page(url: str) -> tuple:
+    """出典ページを取得し (ステータス, Content-Type, 本文テキスト, 代表画像URL, 題名) を返す。通信の失敗は 0。
 
     転送は 1 ホップずつ is_public_http_url に通す (内部アドレスへ誘導されたら止める)。
+    代表画像 (og:image) はここで一緒に読み、写真の取得で同じページを開き直さない。
+    口コミサイトは短時間に何度も開くと確認用のページしか返さなくなるため (サウナイキタイで実測)。
     """
     opener = urllib.request.build_opener(_ValidatedRedirect)
     req = urllib.request.Request(url, headers={
@@ -279,13 +321,14 @@ def _fetch_source_page(url: str) -> tuple[int, str, str]:
             status = getattr(res, "status", 200) or 200
             ctype = (res.headers.get("Content-Type") or "").lower()
             if ctype and "html" not in ctype:
-                return status, ctype, ""
+                return status, ctype, "", [], ""
             raw = res.read(SOURCE_CHECK_MAX_BYTES)
             charset = res.headers.get_content_charset()
+            final_url = res.geturl() or url
     except urllib.error.HTTPError as e:
-        return e.code, "", ""
+        return e.code, "", "", [], ""
     except Exception:
-        return 0, "", ""
+        return 0, "", "", [], ""
     if not charset:
         m = _META_CHARSET_RE.search(raw[:4096])
         charset = m.group(1).decode("ascii", "ignore") if m else "utf-8"
@@ -297,7 +340,7 @@ def _fetch_source_page(url: str) -> tuple[int, str, str]:
     except LookupError:
         doc = raw.decode("utf-8", errors="ignore")
     text = html.unescape(_TAG_RE.sub(" ", _SCRIPT_STYLE_RE.sub(" ", doc)))
-    return status, ctype or "text/html", text
+    return status, ctype or "text/html", text, _og_image_urls(final_url, doc), _page_title(doc)
 
 
 # 200 のまま「無い」と答えるページ (soft 404) の決まり文句。_name_fold 済みの形で持つ。
@@ -343,7 +386,7 @@ def judge_review_source(name: str, page: tuple[int, str, str] | str | None) -> t
         return False, "取得できないドメイン"
     if page == "search":
         return False, "検索結果の URL (出典ではない)"
-    status, ctype, text = page
+    status, ctype, text = page[:3]
     if status in (404, 410):
         return False, "存在しないページ"
     if status == 0 or status >= 400:
@@ -399,6 +442,14 @@ def verify_review_sources(spots: list[dict]) -> int:
                 dropped.append(f"{spot.get('name', '')[:20]} | {why} | {str(url)[:120]}")
         spot["reviews"] = kept_texts
         spot["review_sources"] = kept_sources
+        # 出典として残したページの代表画像 (写真の取得で使う。保存前に消す)。
+        # 題名にその施設の名前があるページに限る。まとめ記事 (「新橋駅サウナおすすめ4選」) の
+        # 見出し画像や、複数の施設を並べた画像を、その施設の写真として出さないため (実測)。
+        spot["_source_images"] = {
+            u: list(pages[u][3])
+            for u in kept_sources
+            if isinstance(pages.get(u), tuple) and len(pages[u]) > 4 and title_names_facility(spot.get("name", ""), pages[u][4])
+        }
     summary = " / ".join(f"{k} {v}件" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]))
     print(f"[Source Check] 出典ページ {len(urls)}件を確認し、口コミ {removed}件を外しました ({summary})")
     # 外した出典は後から人が開いて確かめられるように残す (公開ページの URL だけで、本文は残さない)
@@ -407,6 +458,19 @@ def verify_review_sources(spots: list[dict]) -> int:
     if len(dropped) > SOURCE_CHECK_LOG_LIMIT:
         print(f"[Source Check] ほか {len(dropped) - SOURCE_CHECK_LOG_LIMIT}件")
     return removed
+
+
+def photo_color_count(img: Image.Image) -> int:
+    """写真らしさの目安: 64x64 に縮め、各色を 16 段階に丸めたときの色の数"""
+    small = img.convert("RGB").resize((64, 64)).point(lambda v: v >> 4 << 4)
+    return len(small.getcolors(64 * 64) or [])
+
+
+def photo_white_share(img: Image.Image) -> float:
+    """ほぼ白 (各色 236 以上) の画素の割合 (64x64 に縮めて数える)"""
+    raw = img.convert("RGB").resize((64, 64)).tobytes()  # Pillow の版に依らない読み方
+    white = sum(1 for i in range(0, len(raw), 3) if raw[i] > 235 and raw[i + 1] > 235 and raw[i + 2] > 235)
+    return white / (64 * 64)
 
 
 def download_and_crop_image(url: str, output_path: Path, target_w: int = 1200, target_h: int = 800) -> bool:
@@ -418,13 +482,19 @@ def download_and_crop_image(url: str, output_path: Path, target_w: int = 1200, t
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
     try:
         with opener.open(req, timeout=5) as res:
-            with open(output_path, "wb") as f:
-                f.write(res.read())
+            body = res.read(PHOTO_MAX_BYTES + 1)
+        if len(body) > PHOTO_MAX_BYTES:
+            raise ValueError("画像が大きすぎます")
+        with open(output_path, "wb") as f:
+            f.write(body)
 
         with Image.open(output_path) as img:
             img = img.convert("RGB")
             target_ratio = target_w / target_h
             w, h = img.size
+            if w < PHOTO_MIN_WIDTH or h < PHOTO_MIN_HEIGHT:
+                # アイコン・ロゴ・小さなサムネイルを引き伸ばして「施設の写真」にしない
+                raise ValueError(f"画像が小さすぎます ({w}x{h})")
             if w / h > target_ratio:
                 new_w = int(h * target_ratio)
                 left = (w - new_w) // 2
@@ -434,6 +504,12 @@ def download_and_crop_image(url: str, output_path: Path, target_w: int = 1200, t
                 top = (h - new_h) // 2
                 img = img.crop((0, top, w, top + new_h))
             img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            colors = photo_color_count(img)
+            if colors < PHOTO_MIN_COLORS:
+                raise ValueError(f"写真ではなく図柄のようです (色数 {colors})")
+            white = photo_white_share(img)
+            if white >= PHOTO_MAX_WHITE:
+                raise ValueError(f"白地のロゴや案内画像のようです (白 {white:.0%})")
             img.save(output_path, "JPEG", quality=85)
         return True
     except Exception as e:
@@ -491,21 +567,8 @@ _META_KEY_RE = re.compile(r"(?:property|name)\s*=\s*[\"\']?\s*([a-zA-Z0-9:_-]+)"
 _META_CONTENT_RE = re.compile(r"content\s*=\s*[\"\']([^\"\']+)[\"\']", re.IGNORECASE)
 
 
-def fetch_og_image_url(page_url: str) -> str | None:
-    """公式サイトの OGP 画像URLを返す。取得できなければ None。
-
-    Gemini は photo_urls を空で返すことが多い (実測: 3ジョブ連続で 0件)。
-    施設の公式サイトは本調査で既に取れているので、そのページが自ら宣言している
-    代表画像 (og:image) を写真候補にする。追加の外部APIは使わない。
-    """
-    page_url = (page_url or "").strip()
-    if not page_url or not is_public_http_url(page_url):
-        return None
-    fetched = _fetch_html_head(page_url)
-    if not fetched:
-        return None
-    final_url, html_text = fetched
-
+def _og_image_urls(final_url: str, html_text: str) -> list[str]:
+    """ページが宣言している代表画像 (og:image → twitter:image の順)"""
     found: dict[str, str] = {}
     for tag in _META_TAG_RE.finditer(html_text):
         raw_tag = tag.group(0)
@@ -519,15 +582,90 @@ def fetch_og_image_url(page_url: str) -> str | None:
         if m_val and m_val.group(1).strip():
             found[key] = m_val.group(1).strip()
 
+    urls: list[str] = []
     for key in _OG_IMAGE_KEYS:
         if key not in found:
             continue
         # OGP の content は相対パスでも規約違反ではないため絶対URLへ直す
         candidate = urllib.parse.urljoin(final_url, html.unescape(found[key]))
         if is_public_http_url(candidate):
-            return candidate
+            if candidate not in urls:
+                urls.append(candidate)
+            continue
         print(f"[OGP] 画像URLが許可されないため使いません: {candidate[:80]}")
-    return None
+    return urls
+
+
+def fetch_og_image_url(page_url: str) -> str | None:
+    """公式サイトの OGP 画像URLを返す。取得できなければ None。
+
+    Gemini は photo_urls を空で返すことが多い (実測: 3ジョブ連続で 0件)。
+    施設の公式サイトは本調査で既に取れているので、そのページが自ら宣言している
+    代表画像 (og:image) を写真候補にする。追加の外部APIは使わない。
+    """
+    page_url = (page_url or "").strip()
+    if not page_url or not is_public_http_url(page_url):
+        return None
+    fetched = _fetch_html_head(page_url)
+    if not fetched:
+        return None
+    urls = _og_image_urls(*fetched)
+    return urls[0] if urls else None
+
+
+# 写真ではない画像 (ロゴ・アイコン・ボタン・バナー・アプリの案内など) のファイル名
+_NON_PHOTO_RE = re.compile(
+    r"logo|ロゴ|icon|favicon|sprite|btn|button|badge|bnr|appstore|app-store|googleplay|google-play"
+    r"|arrow|loading|spacer|blank|no[-_]?image|avatar|profile|qr[-_.]"
+    # 地図・フロア案内・SNS のボタン (実測: グランハマーの /img/map/8R.png、コリドーの湯の sns_twitter_b.png)
+    r"|/maps?/|[-_]maps?[-_.]|floor|access[-_]?map|sns[-_]|twitter|facebook|instagram|line[-_]?(?:btn|icon)",
+    re.IGNORECASE,
+)
+# 口コミサイトやブログが全ページ共通で使う代表画像 (施設の写真ではない)
+_GENERIC_OG_RE = re.compile(r"/(?:og|ogp|og[-_]?image|ogimage|default|common|share|site)[-_.\w]*\.(?:jpe?g|png|webp)", re.I)
+_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_IMG_ATTR_RES = tuple(
+    re.compile(rf"\b{name}\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
+    for name in ("data-src", "data-original", "data-lazy-src", "src")
+)
+
+
+def is_photo_like_url(url: str) -> bool:
+    """URL から見て施設の写真になり得る画像か (ロゴ・アイコン・SVG・GIF を除く)"""
+    path = urllib.parse.unquote(urllib.parse.urlparse(url or "").path)
+    if not path or path.endswith("/") or path.lower().endswith((".svg", ".gif", ".ico")):
+        return False
+    return not _NON_PHOTO_RE.search(path)
+
+
+def page_image_urls(page_url: str, inline: bool = False) -> list[str]:
+    """ページから写真の候補 URL を集める (代表画像が先、inline なら本文の <img> も)。
+
+    取得先は外部ページなので、画像 URL も 1 つずつ is_public_http_url で検証する。
+    """
+    page_url = (page_url or "").strip()
+    if not page_url or not is_public_http_url(page_url):
+        return []
+    fetched = _fetch_html_head(page_url)
+    if not fetched:
+        return []
+    final_url, html_text = fetched
+    urls = _og_image_urls(final_url, html_text)
+    if inline:
+        picked = 0
+        for tag in _IMG_TAG_RE.finditer(html_text):
+            if picked >= PHOTO_INLINE_LIMIT:
+                break
+            for attr in _IMG_ATTR_RES:
+                m = attr.search(tag.group(0))
+                if not m or m.group(1).strip().startswith("data:"):
+                    continue
+                candidate = urllib.parse.urljoin(final_url, html.unescape(m.group(1).strip()))
+                if is_public_http_url(candidate) and is_photo_like_url(candidate) and candidate not in urls:
+                    urls.append(candidate)
+                    picked += 1
+                break
+    return [u for u in urls if is_photo_like_url(u)]
 
 
 def extract_json_from_text(text: str) -> dict:
@@ -925,10 +1063,13 @@ def build_review_backfill_prompt(names: list[str], area: str, theme: str, target
 - text ごとに、その声を確認できたページの URL を source_url に必ず入れること。
   URL を示せない声は挙げないこと。
 - 施設の運営者自身による紹介文や広告文 (「〜を承っております」など) は利用者の声ではないので入れないこと。
+- official_url には、その施設自身が運営する公式サイト (店舗ページ) の URL を入れること。
+  口コミサイト・予約サイト・地図・SNS・ブログは公式サイトではないので入れない。
+  検索で確認できなければ空文字 "" にすること。推測で URL を書かないこと。
 - 入力した施設名を name にそのまま使い、勝手に別施設へ置き換えないこと。
 - 出力は ```json ... ``` の中に次の形のJSONのみ。前置き・解説は不要。
 
-{{"results": [{{"name": "施設名", "reviews": [{{"text": "クチコミの要約", "source_url": "https://…"}}]}}]}}"""
+{{"results": [{{"name": "施設名", "official_url": "", "reviews": [{{"text": "クチコミの要約", "source_url": "https://…"}}]}}]}}"""
 
 
 def _ask_reviews(batch: list[dict], area: str, theme: str, api_key: str, models: tuple) -> list:
@@ -995,12 +1136,75 @@ def backfill_reviews(
             if not spot:
                 continue
             got = merge_reviews(spot, row.get("reviews"))
+            official = str(row.get("official_url") or "").strip()
+            # 公式サイトが分からなかった施設だけ、候補として控える (ページを開いて確かめてから使う)
+            if official.startswith(("http://", "https://")) and not (spot.get("url") or "").strip():
+                spot.setdefault("_official_url_candidate", official)
             added += got
             if got:
                 filled_spots += 1
 
     print(f"[Review Backfill] {len(targets)}件中 {filled_spots}件にクチコミを合計 {added}件追加しました")
     return added
+
+
+# 公式サイトではないサイト (口コミ・予約・地図・SNS・ブログ・まとめ)。施設名が載っていても公式とは扱わない
+_NOT_OFFICIAL_HOSTS = (
+    "sauna-ikitai.com", "saunatime.jp", "tabelog.com", "hotpepper.jp", "jalan.net", "rakuten.co.jp",
+    "ikyu.com", "retty.me", "gnavi.co.jp", "tripadvisor.", "asoview.com", "onsen.nifty.com", "jorudan.co.jp",
+    "google.", "goo.gl", "yahoo.", "bing.com", "instagram.com", "facebook.com", "twitter.com", "x.com",
+    "tiktok.com", "youtube.com", "line.me", "note.com", "ameblo.jp", "hatenablog.", "livedoor.", "fc2.com",
+    "wikipedia.org", "navitime.", "mapion.", "ekiten.jp", "booking.com", "expedia.", "agoda.",
+)
+
+
+def is_official_site_candidate(url: str) -> bool:
+    """口コミサイト・予約サイト・SNS などではない、公式サイトになり得る URL か"""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    return not any(host == h or host.endswith("." + h) or (h.endswith(".") and h in host) for h in _NOT_OFFICIAL_HOSTS)
+
+
+def verify_official_urls(spots: list[dict]) -> int:
+    """口コミの追加取得で得た公式サイトの候補を開き、施設名が載っていれば url に採る。採った件数を返す。
+
+    公式サイトの URL は写真の取得元にもなる (実測: 吉祥寺×サウナ 5 施設中 4 施設で URL が空で、
+    写真が 0 枚だった)。Gemini が書いた URL なので、ページを開いて施設名を確かめてから使う。
+    """
+    targets = [s for s in spots if s.get("_official_url_candidate") and not (s.get("url") or "").strip()]
+    for s in spots:
+        if s not in targets:
+            s.pop("_official_url_candidate", None)
+    if not targets or not REVIEW_SOURCE_CHECK_ENABLED:
+        for s in targets:
+            s.pop("_official_url_candidate", None)
+        return 0
+
+    def _check(spot: dict) -> str:
+        url = spot.pop("_official_url_candidate")
+        if url.startswith(GROUNDING_REDIRECT_PREFIX):
+            url = resolve_grounding_redirect(url)
+            if url.startswith(GROUNDING_REDIRECT_PREFIX):
+                return ""
+        if is_search_result_url(url) or not is_official_site_candidate(url) or not is_public_http_url(url):
+            return ""
+        ok, why = judge_review_source(spot.get("name", ""), _fetch_source_page(url))
+        return url if ok and why == "施設名を確認" else ""
+
+    with ThreadPoolExecutor(max_workers=min(SOURCE_CHECK_WORKERS, len(targets))) as pool:
+        found = list(pool.map(_check, targets))
+    adopted = 0
+    for spot, url in zip(targets, found, strict=True):
+        if url:
+            spot["url"] = url
+            spot["url_source"] = "backfill"
+            adopted += 1
+    print(f"[Official URL] 公式サイトの候補 {len(targets)}件を開き、施設名を確かめた {adopted}件を採りました")
+    return adopted
 
 
 def _area_tokens(area: str) -> list[str]:
@@ -1144,28 +1348,76 @@ def safe_spot_slug(raw, fallback: str) -> str:
     return slug or fallback
 
 
+def _photo_pages(spot: dict) -> list[tuple[str, str]]:
+    """写真を探しに行くページ: 公式サイト、次に口コミの出典ページ (出典確認を通ったもの)"""
+    pages: list[tuple[str, str]] = []
+    official = (spot.get("url") or "").strip()
+    if official:
+        pages.append((official, "official"))
+    for src in spot.get("review_sources") or []:
+        if has_review_source(src) and not is_search_result_url(src) and all(src != u for u, _ in pages):
+            pages.append((src, "review_source"))
+    return pages[:PHOTO_PAGE_LIMIT]
+
+
+def _photo_candidates(spot: dict):
+    """(画像URL, 掲載ページURL, 由来) を優先順に返す。ページは必要になった分だけ開く。
+
+    口コミの出典ページは、出典確認で開いたときに読んだ代表画像を使い、開き直さない。
+    """
+    llm = [u for u in (spot.get("photo_urls") or []) if isinstance(u, str) and u.startswith("http")]
+    for url in llm:
+        yield url, "", "llm"
+    if len(llm) >= PHOTOS_PER_SPOT:
+        # 調査応答が十分な数の画像URLを返したときは、外部ページを開かない
+        return
+    cached = spot.get("_source_images") if isinstance(spot.get("_source_images"), dict) else {}
+    for page, origin in _photo_pages(spot):
+        if origin == "review_source" and page in cached:
+            found = [u for u in cached[page] if is_photo_like_url(u)]
+        else:
+            found = page_image_urls(page, inline=(origin == "official"))
+        for url in found:
+            if origin == "review_source" and _GENERIC_OG_RE.search(urllib.parse.urlparse(url).path):
+                continue
+            yield url, page, origin
+
+
 def _photos_for_spot(spot: dict, slug: str, output_dir: Path) -> list[dict]:
-    """1 スポット分の写真を取得する (並列実行される。spot は読むだけで書き換えない)"""
-    urls = [u for u in (spot.get("photo_urls") or []) if isinstance(u, str) and u.startswith("http")]
-    origins = ["llm"] * len(urls)
-    if not urls:
-        # 調査応答が画像URLを返さなかった場合だけ、公式サイトの OGP 画像を候補にする
-        og_url = fetch_og_image_url(spot.get("url") or "")
-        if og_url:
-            urls, origins = [og_url], ["ogp"]
-    photos = []
-    for p_idx, url in enumerate(urls[:PHOTOS_PER_SPOT]):
-        target = output_dir / f"{slug}_photo_{p_idx + 1}.jpg"
-        if download_and_crop_image(url, target):
-            host = urllib.parse.urlparse(url).netloc
-            photos.append(
-                {
-                    "path": str(target),
-                    "caption": f"{spot.get('name', '')}（出典: {host}）",
-                    "source_url": url,
-                    "photo_source": origins[p_idx],
-                }
-            )
+    """1 スポット分の写真を取得する (並列実行される。spot は読むだけで書き換えない)
+
+    写真ごとに、画像そのものの URL と、それが載っていたページの URL を残す。
+    口コミの出典ページの画像は別の施設のものが混ざり得るので、画面で掲載ページを
+    開いて確かめられるようにするため。
+    """
+    photos: list[dict] = []
+    tried: set[str] = set()
+    digests: set[str] = set()
+    for url, page, origin in _photo_candidates(spot):
+        if len(photos) >= PHOTOS_PER_SPOT or len(tried) >= PHOTO_TRY_LIMIT:
+            break
+        if url in tried:
+            continue
+        tried.add(url)
+        target = output_dir / f"{slug}_photo_{len(photos) + 1}.jpg"
+        if not download_and_crop_image(url, target):
+            continue
+        digest = sha256(target.read_bytes()).hexdigest()
+        if digest in digests:
+            # 同じ画像の別サイズ (large / medium など) は 1 枚として数える
+            target.unlink(missing_ok=True)
+            continue
+        digests.add(digest)
+        host = urllib.parse.urlparse(page or url).netloc
+        photos.append(
+            {
+                "path": str(target),
+                "caption": f"{spot.get('name', '')}（出典: {host}）",
+                "source_url": url,
+                "page_url": page,
+                "photo_source": origin,
+            }
+        )
     return photos
 
 
@@ -1350,6 +1602,7 @@ def run_autonomous_research(
     unsourced_dropped = 0
     sources_resolved = 0
     sources_rejected = 0
+    official_added = 0
     if grounded:
         unsourced_dropped = sum(drop_unsourced_reviews(s) for s in data["spots"])
         if unsourced_dropped:
@@ -1357,6 +1610,7 @@ def run_autonomous_research(
         _notify(progress, "reviews", f"{len(data['spots'])} 件の利用者の声を出典つきで集めています")
         reviews_added = backfill_reviews(data["spots"], area, theme, key, models)
         sources_resolved = resolve_source_urls(data["spots"], sources)
+        official_added = verify_official_urls(data["spots"])
         if REVIEW_SOURCE_CHECK_ENABLED and any(s.get("reviews") for s in data["spots"]):
             _notify(progress, "reviews", "口コミの出典ページを開いて、施設のページか確かめています")
         sources_rejected = verify_review_sources(data["spots"])
@@ -1385,6 +1639,7 @@ def run_autonomous_research(
     meta["reviews_unsourced_dropped"] = unsourced_dropped
     meta["source_redirects_resolved"] = sources_resolved
     meta["reviews_source_rejected"] = sources_rejected
+    meta["official_urls_backfilled"] = official_added
     meta["reviews_total"] = sum(len(s.get("reviews") or []) for s in data["spots"])
     meta["area_verified_count"] = sum(1 for s in data["spots"] if s.get("area_match") in ("address", "proximity"))
     meta["area_unverified_count"] = sum(1 for s in data["spots"] if s.get("area_match") == "unverified")
@@ -1397,6 +1652,9 @@ def run_autonomous_research(
         _notify(progress, "photos", "公式サイトなどの写真を取得しています")
         attached = attach_photos(data, Path(output_dir))
         print(f"[Research Engine] 実在画像の取得: {attached}枚")
+    for s in data["spots"]:
+        s.pop("_source_images", None)
+        s.pop("_official_url_candidate", None)
 
     print(
         f"[Research Engine] 調査完了: {len(data['spots'])} 件 (要求 {count} 件 / "
