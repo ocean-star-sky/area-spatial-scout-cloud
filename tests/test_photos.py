@@ -90,6 +90,13 @@ def test_body_images_are_capped(pages, monkeypatch):
         ("https://a.example/assets/img/global/appstore.png", False),
         ("https://a.example/images/important_bnr.png", False),
         ("https://a.example/", False),
+        ("https://grandhammer.example/themes/img/map/8R.png.webp", False),
+        ("https://a.example/img/floor_guide_7f.jpg", False),
+        ("https://corridor.example/img/common/sns_twitter_b.png", False),
+        ("https://a.example/img/access-map.png", False),
+        ("https://a.example/img/main_map.png", False),
+        ("https://kudochi.example/img/main1.jpg", True),
+        ("https://hotel.example/images/mapletree_lounge.jpg", True),  # map で始まる語は地図ではない
     ],
 )
 def test_photo_like_urls(url, ok):

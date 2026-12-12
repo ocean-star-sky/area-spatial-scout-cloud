@@ -616,7 +616,9 @@ def fetch_og_image_url(page_url: str) -> str | None:
 # 写真ではない画像 (ロゴ・アイコン・ボタン・バナー・アプリの案内など) のファイル名
 _NON_PHOTO_RE = re.compile(
     r"logo|ロゴ|icon|favicon|sprite|btn|button|badge|bnr|appstore|app-store|googleplay|google-play"
-    r"|arrow|loading|spacer|blank|no[-_]?image|avatar|profile|qr[-_.]",
+    r"|arrow|loading|spacer|blank|no[-_]?image|avatar|profile|qr[-_.]"
+    # 地図・フロア案内・SNS のボタン (実測: グランハマーの /img/map/8R.png、コリドーの湯の sns_twitter_b.png)
+    r"|/maps?/|[-_]maps?[-_.]|floor|access[-_]?map|sns[-_]|twitter|facebook|instagram|line[-_]?(?:btn|icon)",
     re.IGNORECASE,
 )
 # 口コミサイトやブログが全ページ共通で使う代表画像 (施設の写真ではない)

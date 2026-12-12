@@ -772,6 +772,13 @@ MUTATIONS = [
         "            if False:",
         "tests/test_photos.py::test_logos_on_white_are_not_used_as_photos",
     ),
+    (
+        "地図・フロア案内・SNS ボタンも写真にする",
+        "research_engine.py",
+        '    r"|/maps?/|[-_]maps?[-_.]|floor|access[-_]?map|sns[-_]|twitter|facebook|instagram|line[-_]?(?:btn|icon)",',
+        '    r"",',
+        "tests/test_photos.py::test_photo_like_urls",
+    ),
 ]
 
 
